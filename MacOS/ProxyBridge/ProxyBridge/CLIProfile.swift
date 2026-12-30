@@ -35,7 +35,7 @@ struct CLIProxy: Decodable, Equatable, ProxyEntry {
 struct CLIProfile {
     var name: String
     var proxies: [CLIProxy]
-    var rules: [[String: Any]]      // as saved by the app: processNames, targetHosts, targetPorts, protocol, action, enabled
+    var rules: [[String: Any]]      // preserve all saved fields, including includeChildren and includeLocalhost
     var dnsEnabled: Bool = true     // the profile's Enable DNS setting, on when the profile has none
     var defaultProxyId: String?     // the proxy rules set to "DEFAULT" use, the first proxy when missing
 }
@@ -64,7 +64,7 @@ enum CLIProfileLoader {
             throw CLIProfileError.invalid("This does not look like a ProxyBridge macOS profile (no proxyConfigs or proxyRules). Profiles exported from the Windows app use a different layout and can't be loaded here.")
         }
         let proxies = try decodeProxies(obj["proxyConfigs"] ?? [])
-        let rules = obj["proxyRules"] as? [[String: Any]] ?? []
+        let rules = try decodeRules(obj["proxyRules"])
         return CLIProfile(name: (obj["name"] as? String) ?? "profile", proxies: proxies, rules: rules,
                           dnsEnabled: obj["dnsEnabled"] as? Bool ?? true,
                           defaultProxyId: obj["defaultProxyId"] as? String)
@@ -84,13 +84,34 @@ enum CLIProfileLoader {
         let dnsKey = name == active ? "dnsEnabled" : "profile.\(name).dnsEnabled"
         let defaultKey = name == active ? "defaultProxyId" : "profile.\(name).defaultProxyId"
         let proxies = try decodeProxies(read(configsKey) ?? [])
-        let rules = read(rulesKey) as? [[String: Any]] ?? []
+        let rules = try decodeRules(read(rulesKey))
         return CLIProfile(name: name, proxies: proxies, rules: rules, dnsEnabled: read(dnsKey) as? Bool ?? true,
                           defaultProxyId: read(defaultKey) as? String)
     }
 
     static func savedNames(read: Reader) -> (names: [String], active: String?) {
         (read("profiles") as? [String] ?? [], read("activeProfile") as? String)
+    }
+
+    // GUI profile import and CLI share this check. An absent flag is a legacy rule. A malformed
+    // flag must not disable inheritance, or a missing action silently turn the whole tree DIRECT.
+    static func decodeRules(_ value: Any?) throws -> [[String: Any]] {
+        guard let value else { return [] }
+        guard let rules = value as? [[String: Any]] else {
+            throw CLIProfileError.invalid("The profile's proxyRules must be a list of rules.")
+        }
+        for (index, rule) in rules.enumerated() {
+            guard let flag = rule["includeChildren"] else { continue }
+            guard let number = flag as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
+                throw CLIProfileError.invalid("Rule \(index + 1) requires true or false for includeChildren.")
+            }
+            guard number.boolValue else { continue }
+            guard rule["processNames"] is String, let action = rule["action"] as? String, !action.isEmpty,
+                  ["targetHosts", "targetPorts", "protocol"].allSatisfy({ rule[$0] == nil || rule[$0] is String }) else {
+                throw CLIProfileError.invalid("Rule \(index + 1) has invalid process tree settings.")
+            }
+        }
+        return rules
     }
 
     // the proxy list is stored as json Data (or an already decoded array in an export)
@@ -148,13 +169,13 @@ enum CLIProfileLoader {
         for (i, rule) in profile.rules.enumerated() {
             let action = rule["action"] as? String ?? "DIRECT"
             if action != "DIRECT" && action != "BLOCK" && action != DefaultProxy.action && !ids.contains(action) {
-                out.append("rule \(i + 1) sends traffic to a proxy that is not in this profile, it will go direct")
+                out.append("rule \(i + 1) references a missing proxy, matching traffic will be blocked")
             }
         }
         if profile.rules.isEmpty { out.append("the profile has no rules, nothing will be redirected") }
         if DefaultProxy.usesDefault(profile.rules) {
             if profile.proxies.isEmpty {
-                out.append("rules use the default proxy, but the profile has no proxy, so they will go direct")
+                out.append("the profile has no proxy. Default rules with Include Children block traffic. Other Default rules go direct")
             } else if let id = profile.defaultProxyId, !ids.contains(id) {
                 out.append("defaultProxyId '\(id)' is not a proxy in this profile, the first proxy is used as the default")
             }

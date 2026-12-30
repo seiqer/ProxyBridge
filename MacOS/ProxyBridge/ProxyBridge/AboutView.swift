@@ -8,17 +8,21 @@ struct AboutView: View {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
     }
 
+    private var build: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "—"
+    }
+
     var body: some View {
         VStack(spacing: 20) {
             Text("ProxyBridge")
                 .font(.system(size: 28, weight: .bold))
                 .foregroundColor(.accentColor)
 
-            Text(verbatim: "Version \(appVersion)")
+            Text("Version \(appVersion) · Local build \(build)")
                 .font(.system(size: 14))
                 .foregroundColor(.secondary)
 
-            Text("Universal proxy client for macOS applications")
+            Text("This local build uses manual updates only.")
                 .font(.system(size: 14))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)

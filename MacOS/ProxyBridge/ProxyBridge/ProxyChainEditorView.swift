@@ -6,6 +6,7 @@ struct ProxyChainEditorView: View {
     var existing: ProxyBridgeViewModel.ProxyConfig?
     @Environment(\.dismiss) private var dismiss
 
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @State private var name = ""
     @State private var hopIds: [String] = []
 
@@ -20,7 +21,7 @@ struct ProxyChainEditorView: View {
         VStack(spacing: 0) {
             HStack {
                 Image(systemName: "link").font(.title2).foregroundColor(.accentColor)
-                Text(existing == nil ? "Add Proxy Chain" : "Edit Proxy Chain").font(.title2).fontWeight(.semibold)
+                Text(LocalizedStringKey(existing == nil ? "Add Proxy Chain" : "Edit Proxy Chain")).font(.title2).fontWeight(.semibold)
                 Spacer()
             }
             .padding()
@@ -41,12 +42,12 @@ struct ProxyChainEditorView: View {
                             Text("Proxies, first to last").fontWeight(.medium)
                             Text("*").foregroundColor(.red)
                             Spacer()
-                            Text("\(hopIds.count) of \(ProxyChain.maxHops)").font(.caption).foregroundColor(.secondary)
+                            Text(verbatim: "\(hopIds.count) / \(ProxyChain.maxHops)").font(.caption).foregroundColor(.secondary)
                         }
                         ForEach(Array(hopIds.enumerated()), id: \.offset) { index, id in
                             HStack {
                                 Text(verbatim: "\(index + 1).").foregroundColor(.secondary)
-                                Text(hop(id)?.displayName ?? "Missing proxy").foregroundColor(hop(id) == nil ? .red : .primary)
+                                Text(hop(id)?.displayName(in: language) ?? language.text("Missing proxy")).foregroundColor(hop(id) == nil ? .red : .primary)
                                 Spacer()
                                 Button { hopIds.swapAt(index, index - 1) } label: { Image(systemName: "arrow.up") }
                                     .disabled(index == 0)
@@ -59,7 +60,7 @@ struct ProxyChainEditorView: View {
                         }
                         Menu("Add a proxy") {
                             ForEach(candidates) { proxy in
-                                Button(proxy.displayName) { hopIds.append(proxy.id) }
+                                Button(proxy.displayName(in: language)) { hopIds.append(proxy.id) }
                             }
                         }
                         .disabled(hopIds.count >= ProxyChain.maxHops || candidates.isEmpty)
@@ -69,7 +70,7 @@ struct ProxyChainEditorView: View {
                     }
                     .padding(.vertical, 8)
 
-                    Text("The traffic goes through the proxies from top to bottom. Only the last one is asked to connect to the destination, the others are only told the address of the next one. Each proxy sees the traffic that is not encrypted by the app itself. Chains carry TCP only, UDP for a rule that uses a chain goes direct.")
+                    Text("The traffic goes through the proxies from top to bottom. Only the last one is asked to connect to the destination, the others are only told the address of the next one. Each proxy sees the traffic that is not encrypted by the app itself. Chains carry TCP only. Matching UDP traffic is blocked.")
                         .font(.caption).foregroundColor(.secondary)
                 }
             }

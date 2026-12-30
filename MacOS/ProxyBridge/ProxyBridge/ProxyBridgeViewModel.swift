@@ -8,6 +8,8 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     @Published var connections: [ConnectionLog] = []
     @Published var activityLogs: [ActivityLog] = []
     @Published var isProxyActive = false
+    @Published private(set) var tunnelInterrupted = false
+    @Published private(set) var ruleSyncError: String?
     @Published var isTrafficLoggingEnabled = true
     // the system DNS proxy lets the extension learn which names belong to which addresses, which
     // host name rules and "send hostname" need. per profile, on by default
@@ -64,8 +66,8 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         var isChain: Bool { type.lowercased() == ProxyChain.type }
 
         // name is optional, show type and host:port either way
-        var displayName: String {
-            let server = isChain ? "CHAIN of \(chain?.count ?? 0)" : "\(type.uppercased()) \(host):\(port)"
+        func displayName(in language: AppLanguage) -> String {
+            let server = isChain ? language.format("CHAIN of %ld", chain?.count ?? 0) : "\(type.uppercased()) \(host):\(port)"
             return name.isEmpty ? server : "\(name) = \(server)"
         }
 
@@ -295,7 +297,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         LoginItem.applyToSystem(UserDefaults.standard.bool(forKey: "runAtStartup"))
         if let session = tunnelSession {
             sendProxyConfigsToExtension(session: session)
-            RuleManager.resyncRules(session: session) { _, _ in }
+            syncRules(session: session)
             sendTrafficLoggingToExtension(isTrafficLoggingEnabled)
         }
         applyDNSProxy()
@@ -400,7 +402,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     // create a new profile from a .pbprofile json and switch to it
     @discardableResult
     func importProfile(from data: Data) -> Bool {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rules = try? CLIProfileLoader.decodeRules(obj["proxyRules"]),
+              PropertyListSerialization.propertyList(rules, isValidFor: .binary) else { return false }
         var base = (obj["name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? "Imported"
         if base.isEmpty { base = "Imported" }
         let name = uniqueProfileName(base)
@@ -414,7 +418,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         } else {
             d.removeObject(forKey: profileConfigsKey(name))
         }
-        d.set(obj["proxyRules"] as? [[String: Any]] ?? [], forKey: profileRulesKey(name))
+        d.set(rules, forKey: profileRulesKey(name))
         d.set(obj["trafficLoggingEnabled"] as? Bool ?? true, forKey: profileLoggingKey(name))
         d.set(obj["closeToMenuBar"] as? Bool ?? false, forKey: profileCloseKey(name))
         d.set(obj["runAtStartup"] as? Bool ?? false, forKey: profileStartupKey(name))
@@ -453,7 +457,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         if let session = tunnelSession {
             sendProxyConfigsToExtension(session: session)
             // the first proxy becomes the default, rules set to Default follow it
-            RuleManager.resyncRules(session: session) { _, _ in }
+            syncRules(session: session)
         }
     }
 
@@ -477,7 +481,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         defaultProxyId = id
         UserDefaults.standard.set(id, forKey: "defaultProxyId")
         if changes, let session = tunnelSession {
-            RuleManager.resyncRules(session: session) { _, _ in }
+            syncRules(session: session)
         }
     }
 
@@ -497,17 +501,17 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     }
 
     func removeProxyConfig(_ config: ProxyConfig) {
-        // reset any rules pointing to this config to DIRECT so they don't silently go direct anyway
+        // A deleted proxy must not turn an opted-in process tree into a direct route.
         if var saved = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] {
             var changed = false
             for i in saved.indices where (saved[i]["action"] as? String) == config.id {
-                saved[i]["action"] = "DIRECT"
+                saved[i]["action"] = DefaultProxy.withoutProxy(for: saved[i])
                 changed = true
             }
             if changed {
                 UserDefaults.standard.set(saved, forKey: "proxyRules")
                 if let session = tunnelSession {
-                    RuleManager.resyncRules(session: session) { _, _ in }
+                    syncRules(session: session)
                 }
             }
         }
@@ -521,14 +525,14 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         }
         if let session = tunnelSession {
             sendProxyConfigsToExtension(session: session)
-            RuleManager.resyncRules(session: session) { _, _ in }
+            syncRules(session: session)
         }
     }
     
     // the proxies that are not chains, the ones a chain is made of
     var ordinaryProxies: [ProxyConfig] { proxyConfigs.filter { !$0.isChain } }
 
-    // rules that go Direct and chains that are deleted or shortened when this proxy is deleted. the delete
+    // affected rules and chains that are deleted or shortened when this proxy is deleted. the delete
     // dialog and the deletion both use ProxyChain.chainsLosing, so the dialog says what will happen
     func removalImpact(of config: ProxyConfig) -> (rules: Int, deletedChains: Int, shortenedChains: Int) {
         let losing = ProxyChain.chainsLosing(config.id, in: proxyConfigs)
@@ -538,7 +542,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     }
 
     // a deleted proxy leaves every chain it was in. a chain that is then too short is deleted as well, with
-    // its rules set to Direct, like any other proxy
+    // its rules updated like those of any other proxy
     private func removeFromChains(_ id: String) {
         for (chain, remaining) in ProxyChain.chainsLosing(id, in: proxyConfigs) {
             if remaining.count >= ProxyChain.minHops {
@@ -589,6 +593,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             guard let self = self else { return }
             
             if let error = error {
+                self.tunnelInterrupted = true
                 self.addLog("ERROR", "Failed to load managers: \(error.localizedDescription)")
                 return
             }
@@ -604,6 +609,7 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             
             manager.saveToPreferences { saveError in
                 if let saveError = saveError {
+                    self.tunnelInterrupted = true
                     self.addLog("ERROR", "Failed to save preferences: \(saveError.localizedDescription)")
                     return
                 }
@@ -669,48 +675,49 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             guard let self = self else { return }
 
             if let loadError = loadError {
+                self.tunnelInterrupted = true
                 self.addLog("ERROR", "Failed to reload preferences: \(loadError.localizedDescription)")
                 return
             }
 
-            guard let session = manager.connection as? NETunnelProviderSession else { return }
-
-            // register before startTunnel so we can't miss a fast .connected transition
-            // remove the observer the moment it fires in oneshot to avoid configuring twice
-            var observer: NSObjectProtocol?
-            observer = NotificationCenter.default.addObserver(
-                forName: .NEVPNStatusDidChange,
-                object: session,
-                queue: .main
-            ) { [weak self] _ in
-                guard let self = self, session.status == .connected else { return }
-                if let obs = observer { NotificationCenter.default.removeObserver(obs) }
-                observer = nil
-
-                self.setupLogPolling(session: session)
-                if !self.proxyConfigs.isEmpty {
-                    self.sendProxyConfigsToExtension(session: session)
-                }
-                
-                RuleManager.loadRulesFromUserDefaults(session: session) { success, count in
-                    if success && count > 0 {
-                        self.addLog("INFO", "Loaded \(count) rule(s) from local storage")
-                    }
-                }
+            guard let session = manager.connection as? NETunnelProviderSession else {
+                self.tunnelInterrupted = true
+                self.addLog("ERROR", "The proxy tunnel session is not available")
+                return
             }
 
-            do {
-                DispatchQueue.main.async { self.watchTunnelStart(session: session) }
-                try session.startTunnel()
-                DispatchQueue.main.async {
-                    self.isProxyActive = true
-                    self.addLog("INFO", "Proxy tunnel started")
+            DispatchQueue.main.async {
+                do {
+                    let rules = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+                    let options = try RuleManager.startupOptions(rules: rules, defaultAction: RuleManager.savedDefaultAction())
+                    self.watchTunnelStart(session: session)
+                    try session.startTunnel(options: options)
+                } catch {
+                    self.tunnelStartPending = false
+                    self.tunnelWatchdog?.cancel()
+                    self.tunnelInterrupted = true
+                    self.addLog("ERROR", "Failed to start tunnel: \(error.localizedDescription)")
                 }
-            } catch {
-                if let obs = observer { NotificationCenter.default.removeObserver(obs) }
-                observer = nil
-                DispatchQueue.main.async { self.tunnelStartPending = false }
-                self.addLog("ERROR", "Failed to start tunnel: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func tunnelConnected(_ session: NETunnelProviderSession) {
+        guard !isProxyActive || tunnelSession !== session else { return }
+        tunnelStartPending = false
+        tunnelWatchdog?.cancel()
+        isProxyActive = true
+        tunnelInterrupted = false
+        addLog("INFO", "Proxy tunnel started")
+        setupLogPolling(session: session)
+        sendProxyConfigsToExtension(session: session)
+        RuleManager.loadRulesFromUserDefaults(session: session) { [weak self] success, count in
+            guard let self, self.tunnelSession === session else { return }
+            self.ruleSyncError = success ? nil : RuleManager.syncFailure
+            if !success {
+                self.addLog("ERROR", RuleManager.syncFailure)
+            } else if count > 0 {
+                self.addLog("INFO", "Loaded \(count) rule(s) from local storage")
             }
         }
     }
@@ -724,15 +731,22 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         if let old = tunnelFailureObserver { NotificationCenter.default.removeObserver(old) }
         var sawConnecting = false
         tunnelFailureObserver = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: session, queue: .main) { [weak self] _ in
-            guard let self = self, self.tunnelStartPending else { return }
+            guard let self else { return }
             switch session.status {
             case .connecting:
                 sawConnecting = true
             case .connected:
-                self.tunnelStartPending = false
-                self.tunnelWatchdog?.cancel()
-            case .disconnected, .invalid:
-                if sawConnecting { self.tunnelStartFailed(session: session, why: "The tunnel stopped before it was ready") }
+                self.tunnelConnected(session)
+            case .disconnected, .invalid, .reasserting:
+                if self.isProxyActive {
+                    self.isProxyActive = false
+                    self.tunnelInterrupted = true
+                    self.tunnelSession = nil
+                    self.stopLogPollingTimer()
+                    self.addLog("ERROR", "Proxy tunnel interrupted. Traffic may go direct until the tunnel reconnects.")
+                } else if sawConnecting && self.tunnelStartPending && session.status != .reasserting {
+                    self.tunnelStartFailed(session: session, why: "The tunnel stopped before it was ready")
+                }
             default:
                 break
             }
@@ -750,10 +764,17 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         tunnelStartPending = false
         tunnelWatchdog?.cancel()
         isProxyActive = false
+        tunnelInterrupted = true
         TunnelRepair.lastDisconnectReason(session) { [weak self] reason in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 self.addLog("ERROR", "\(why). macOS says: \(reason)")
+                // A failed policy preload cannot be repaired by deleting network preferences.
+                let saved = UserDefaults.standard.array(forKey: "proxyRules") as? [[String: Any]] ?? []
+                if RuleManager.updateAction(for: saved) == "setTreeRules" {
+                    self.addLog("ERROR", "Check the process tree rules and extension version before restarting.")
+                    return
+                }
                 if self.tunnelRepairTried {
                     self.addLog("ERROR", "Remove the ProxyBridge entries in System Settings, Network, restart the Mac and open ProxyBridge again. If it still fails, report it with the output of: systemextensionsctl list")
                     return
@@ -772,6 +793,9 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     }
     
     func stopProxy() {
+        tunnelWatchdog?.cancel()
+        if let observer = tunnelFailureObserver { NotificationCenter.default.removeObserver(observer) }
+        tunnelFailureObserver = nil
         guard let session = tunnelSession else {
             isProxyActive = false
             logTimer?.invalidate()
@@ -913,6 +937,12 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
             return nil
         }
 
+        if level == "DEBUG", let process = log["process"] {
+            guard isTrafficLoggingEnabled,
+                  LogFilter.passes(logFilters, proto: log["protocol"] ?? "", process: process,
+                                   destination: log["destination"] ?? "", port: log["port"] ?? "",
+                                   proxy: log["proxy"] ?? "") else { return nil }
+        }
         activityIdCounter &+= 1
         return ActivityLog(
             id: activityIdCounter,
@@ -922,10 +952,18 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         )
     }
 
+    func syncRules(session: NETunnelProviderSession) {
+        RuleManager.resyncRules(session: session) { [weak self] success, _ in
+            guard self?.tunnelSession === session else { return }
+            self?.ruleSyncError = success ? nil : RuleManager.syncFailure
+            if !success { self?.addLog("ERROR", RuleManager.syncFailure) }
+        }
+    }
+
     func sendProxyConfigsToExtension(session: NETunnelProviderSession) {
-        // a broken chain is not sent, so a rule that uses it goes direct. say so where the user looks
+        // A broken chain is omitted from the message. The extension blocks flows that require it.
         for problem in ProxyChain.problems(in: proxyConfigs) {
-            addLog("ERROR", "\(problem). Rules that use it go direct.")
+            addLog("ERROR", "\(problem). Traffic matching this chain is blocked.")
         }
         let message: [String: Any] = ["action": "setProxyConfigs", "configs": ProxyChain.messages(proxyConfigs)]
         guard let data = try? JSONSerialization.data(withJSONObject: message) else {
@@ -985,6 +1023,7 @@ extension ProxyBridgeViewModel: OSSystemExtensionRequestDelegate {
     
     func request(_ request: OSSystemExtensionRequest, didFailWithError error: Error) {
         DispatchQueue.main.async {
+            self.tunnelInterrupted = true
             self.addLog("ERROR", "Extension failed: \(error.localizedDescription)")
         }
     }

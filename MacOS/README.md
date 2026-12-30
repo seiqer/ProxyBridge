@@ -14,6 +14,23 @@ ProxyBridge is a transparent proxy for macOS. It routes the traffic of the appli
 
 Installation, rules, proxy servers, the command line, profiles, troubleshooting and how it works are all in the documentation.
 
+## Include Children
+
+In **Proxy Rules**, enter the executable name or full path of a command, select a SOCKS5 proxy,
+and check **Include Children**. Choose **BOTH** to cover TCP and UDP. For example, a rule for
+`codex` can match a Python interpreter it starts and a curl process started by that interpreter.
+Launching the same interpreter from a sibling shell command leaves it subject to the other rules.
+Keep the terminal and shell out of the rule unless their entire process trees are intended.
+
+This option defaults to off. Matching uses the live parent chain at flow creation, up to 32 ancestors.
+Reparented workers and shared system services may have no traceable link to the launching command.
+With traffic logging on, look for the source, matched ancestor and rule number in the Activity log.
+See the [design and verification notes](INCLUDE_CHILDREN.md) for limitations and test cases.
+
+Flows routed to a missing or invalid proxy are blocked, as is UDP assigned to HTTP or a chain.
+For a rule with Include Children, removing its proxy or having no default proxy also blocks matching
+traffic until a proxy is available or the rule is edited. Explicit DIRECT rules still go direct.
+
 ## Screenshots
 
 <p align="center">
@@ -53,6 +70,10 @@ flowchart TD
 The extension decides once, when the flow starts. Nothing is rewritten: for a proxied flow, the extension is the program's connection and the proxy's client at the same time.
 
 ## Building from Source
+
+For a fork, see the [local build and verification notes](INCLUDE_CHILDREN.md).
+`tests/prepare_local_build.py` creates a separate Release project with matching app, extension,
+and app group identifiers. The steps below assume that the target signing files are already in place.
 
 ### Requirements
 

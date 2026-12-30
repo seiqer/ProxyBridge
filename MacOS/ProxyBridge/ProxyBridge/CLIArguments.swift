@@ -83,7 +83,7 @@ enum CLIArguments {
       --profile -        Read a profile (.pbprofile, exported from the app) from standard input
       --list-profiles    List the saved profiles and exit
       --verbose <0-3>    Logging: 0 silent (default), 1 log messages, 2 connections, 3 both
-      --update           Check for updates
+      --update           Report the local update policy without contacting a server
       --version          Show the version
       -h, --help         Show this help
 

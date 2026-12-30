@@ -1,0 +1,6 @@
+/* SwiftUI uses English source literals for other labels. Keep a separate
+   English table so overriding a Chinese system locale works in both directions. */
+"filters.active" = "Active log filters (%ld) prevent hidden connections from being logged.";
+"remove.chains" = "Chains with fewer than %2$ld remaining proxies will be deleted (%1$ld affected).";
+"remove.hops" = "This proxy will also be removed from other chains (%ld affected).";
+"remove.rules" = "Of the affected rules (%ld), those with Include Children will switch to Block. The others will switch to Direct.";

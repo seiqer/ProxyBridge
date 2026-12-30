@@ -3,6 +3,7 @@ import AppKit
 
 struct ContentView: View {
     @ObservedObject var viewModel: ProxyBridgeViewModel
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @State private var selectedTab = 0
     @State private var connectionSearchText = ""
     @State private var activitySearchText = ""
@@ -10,6 +11,11 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             headerView
+            if viewModel.tunnelInterrupted {
+                warning(Text("Proxy tunnel interrupted. Traffic may go direct until the tunnel reconnects."))
+            } else if let error = viewModel.ruleSyncError {
+                warning(Text(LocalizedStringKey(error)))
+            }
             Divider()
             tabSelector
             Divider()
@@ -18,6 +24,15 @@ struct ContentView: View {
         .frame(minWidth: 800, minHeight: 600)
     }
     
+    private func warning(_ message: Text) -> some View {
+        Label { message } icon: { Image(systemName: "exclamationmark.triangle.fill") }
+            .foregroundStyle(.red)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color.red.opacity(0.08))
+    }
+
     private var headerView: some View {
         HStack {
             Text("ProxyBridge")
@@ -74,7 +89,8 @@ struct ContentView: View {
             $0.process.localizedCaseInsensitiveContains(q) ||
             $0.destination.localizedCaseInsensitiveContains(q) ||
             $0.port.localizedCaseInsensitiveContains(q) ||
-            $0.proxy.localizedCaseInsensitiveContains(q)
+            $0.proxy.localizedCaseInsensitiveContains(q) ||
+            language.connectionAction($0.proxy).localizedCaseInsensitiveContains(q)
         }
     }
 
@@ -92,7 +108,7 @@ struct ContentView: View {
 }
 
 struct TabButton: View {
-    let title: String
+    let title: LocalizedStringKey
     let isSelected: Bool
     let action: () -> Void
     
@@ -109,6 +125,7 @@ struct TabButton: View {
 }
 
 struct ConnectionsView: View {
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     let connections: [ProxyBridgeViewModel.ConnectionLog]
     @Binding var searchText: String
     let activeFilters: Int
@@ -122,7 +139,7 @@ struct ConnectionsView: View {
             if activeFilters > 0 {
                 HStack {
                     Image(systemName: "line.3.horizontal.decrease.circle")
-                    Text("\(activeFilters) log filter\(activeFilters == 1 ? "" : "s") active: connections they hide are not logged.")
+                    Text(language.format("filters.active", activeFilters))
                     Spacer()
                     Button("Edit Filters...") {
                         NSApp.sendAction(#selector(AppDelegate.openLogFilters), to: nil, from: nil)
@@ -160,7 +177,7 @@ struct ConnectionsView: View {
             out.append(LogText.seg(" → ", .secondaryLabelColor))
             out.append(LogText.seg("\(c.destination):\(c.port)", .systemOrange))
             out.append(LogText.seg(" → ", .secondaryLabelColor))
-            out.append(LogText.seg(c.proxy, c.proxy.hasPrefix("Direct") ? .secondaryLabelColor : .systemPurple))
+            out.append(LogText.seg(language.connectionAction(c.proxy), c.proxy.hasPrefix("Direct") ? .secondaryLabelColor : .systemPurple))
             out.append(LogText.seg("\n", .labelColor))
         }
         return out
@@ -265,5 +282,16 @@ struct LogTextView: NSViewRepresentable {
         let docHeight = scrollView.documentView?.bounds.height ?? 0
         let visible = scrollView.contentView.bounds
         return visible.maxY >= docHeight - 24
+    }
+}
+
+// Proxy names and addresses are user data. Only the extension's built-in
+// routing labels are translated, and the raw values are still searchable.
+private extension AppLanguage {
+    func connectionAction(_ value: String) -> String {
+        switch value {
+        case "Direct", LogFilter.noRule, "BLOCK": return text(value)
+        default: return value
+        }
     }
 }

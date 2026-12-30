@@ -36,7 +36,8 @@ enum CLI {
     // the version of the app this executable belongs to. falls back to the bundle that
     // holds the real executable in case the process was started through a link
     static func version() -> String {
-        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String { return v }
+        if let info = Bundle.main.infoDictionary, let v = info["CFBundleShortVersionString"] as? String,
+           let build = info["CFBundleVersion"] as? String { return "\(v) (local build \(build))" }
         if let exe = Bundle.main.executableURL?.resolvingSymlinksInPath() {
             let plist = exe.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
             if let d = NSDictionary(contentsOf: plist), let v = d["CFBundleShortVersionString"] as? String { return v }
@@ -57,7 +58,11 @@ enum CLI {
         if options.help { say(CLIArguments.usage); exit(0) }
         if options.version { say("ProxyBridge CLI \(version())"); exit(0) }
         if options.listProfiles { listProfiles(); exit(0) }
-        if options.update { checkForUpdates() }
+        // Keep the old flag in CLI mode. The upstream installer would replace this fork.
+        if options.update {
+            say("ProxyBridge \(version()). Local build. Upstream updates are disabled.")
+            exit(0)
+        }
 
         guard let spec = options.profile else { fail("--profile is required. Use --help.", code: 2) }
         let profile: CLIProfile
@@ -110,24 +115,6 @@ enum CLI {
             return try CLIProfileLoader.parse(json: data)
         }
         return try CLIProfileLoader.saved(named: spec, read: CLIProfileLoader.appReader)
-    }
-
-    private static func checkForUpdates() -> Never {
-        Task {
-            let info = await UpdateService().checkForUpdates()
-            if let error = info.error { fail(error) }
-            say("Installed: \(info.currentVersion)")
-            say("Latest:    \(info.latestVersion)")
-            if info.isUpdateAvailable {
-                say("An update is available: \(CLIText.safe(info.downloadUrl ?? "see https://github.com/InterceptSuite/ProxyBridge/releases"))")
-                if let notes = info.releaseNotesUrl { say("Release notes: \(CLIText.safe(notes))") }
-            } else {
-                say("You are up to date.")
-            }
-            exit(0)
-        }
-        RunLoop.main.run()
-        exit(0)
     }
 
     private static func guiIsRunning() -> Bool {
@@ -275,7 +262,13 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         }
 
         if session.status == .connected { applyProfile(); return }
-        do { try session.startTunnel() } catch { fail("Could not start the tunnel: \(error.localizedDescription)"); return }
+        do {
+            let action = DefaultProxy.effectiveAction(defaultId: profile.defaultProxyId, proxyIds: profile.proxies.map(\.id))
+            try session.startTunnel(options: RuleManager.startupOptions(rules: profile.rules, defaultAction: action))
+        } catch {
+            fail("Could not start the tunnel: \(error.localizedDescription)")
+            return
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
             self?.startFailed(attempt: attempt, why: "The tunnel did not start in 30 seconds")
         }
@@ -289,6 +282,10 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
         TunnelRepair.lastDisconnectReason(session) { reason in
             DispatchQueue.main.async {
                 CLI.warn("\(why). macOS says: \(CLIText.safe(reason))")
+                if RuleManager.updateAction(for: self.profile.rules) == "setTreeRules" {
+                    self.fail("Check the process tree rules and extension version before restarting.")
+                    return
+                }
                 if self.repairTried {
                     self.fail("The tunnel still does not start. Remove the ProxyBridge entries in System Settings, Network, restart the Mac and run the command again. If it keeps failing, report it with the output of: systemextensionsctl list")
                     return
@@ -318,11 +315,15 @@ final class CLIRunner: NSObject, OSSystemExtensionRequestDelegate {
                 let proxyIds = self.profile.proxies.map { $0.id }
                 if DefaultProxy.usesDefault(self.profile.rules) {
                     let chosen = DefaultProxy.effectiveId(defaultId: self.profile.defaultProxyId, proxyIds: proxyIds)
-                    let label = self.profile.proxies.first { $0.id == chosen }?.label ?? "none, those rules go direct"
+                    let label = self.profile.proxies.first { $0.id == chosen }?.label ?? "none"
                     CLI.say("Default proxy: \(CLIText.safe(label))")
                 }
                 let defaultAction = DefaultProxy.effectiveAction(defaultId: self.profile.defaultProxyId, proxyIds: proxyIds)
-                RuleManager.applyRules(session: session, rules: self.profile.rules, defaultAction: defaultAction) { _, count in
+                RuleManager.applyRules(session: session, rules: self.profile.rules, defaultAction: defaultAction) { success, count in
+                    guard success else {
+                        self.fail(RuleManager.syncFailure)
+                        return
+                    }
                     CLI.say("Profile \"\(CLIText.safe(self.profile.name))\": \(self.profile.proxies.count) proxies, \(count) rules applied")
                     // the extension skips a rule it can't read, don't let that pass silently
                     if count < self.profile.rules.count { CLI.warn("\(self.profile.rules.count - count) rule(s) were rejected by the extension (invalid fields)") }

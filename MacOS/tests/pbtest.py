@@ -5,12 +5,14 @@ approved and the pbtest.pbprofile imported (see README.md). The runner starts th
 
   python3 pbtest.py                     the default set: functional replies hostnames stress dns leaks
   python3 pbtest.py functional stress   only those suites
+  python3 pbtest.py tree                signed extension, loopback only
   python3 pbtest.py --slow              the default set plus the 2.5 minute idle-UDP test
   python3 pbtest.py hostnames:off1080,8080
                                         hostname suite when the "Let proxy resolve DNS" box is unticked on
                                         the proxies with those ports (plain "hostnames" = all ticked)
 
 suites: functional  rule routing, SOCKS5/HTTP/auth, DIRECT, BLOCK, UDP, stuck-handshake cut
+        tree        identical Python client under two parents, IPv4/IPv6, stalled SOCKS5
         replies     SOCKS5 reply in IPv6 form + banner, HTTP 200 + banner, 407 with "200" in the headers,
                     a SOCKS5 REP 0x04 and an HTTP 502 must fail the program's connect, a rule with the
                     program's full path must match (and one with another path must not),
@@ -23,15 +25,18 @@ suites: functional  rule routing, SOCKS5/HTTP/auth, DIRECT, BLOCK, UDP, stuck-ha
         cli         the command line mode: runs pbtest.pbprofile through `ProxyBridge --cli` from /Applications,
                     traffic must be redirected, Ctrl+C must clear everything. Not in the default set: the app
                     must be QUIT and the installed build must have the CLI
-Environment: PB_NTP_IP (default: time.apple.com resolved once), PB_EVENTS (event log path)."""
-import atexit, concurrent.futures as cf, json, os, random, signal, socket, subprocess, sys, threading, time
+Environment: PB_NTP_IP (default: time.apple.com resolved once), PB_EVENTS (event log path),
+             PB_APP_ID (app bundle identifier for a locally signed fork)."""
+import atexit, concurrent.futures as cf, json, os, random, shutil, signal, socket, socketserver, subprocess, sys, threading, time
+import plistlib, re
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.path.join(HERE, "work")
 os.makedirs(WORK, exist_ok=True)
 LOG = os.environ.setdefault("PB_EVENTS", os.path.join(WORK, "events.log"))
 PBUDP = os.path.join(WORK, "pbudp")
-EXT = "com.interceptsuite.ProxyBridge.extension"
+APP_ID = os.environ.get("PB_APP_ID", "com.interceptsuite.ProxyBridge")
+EXT = APP_ID + ".extension"
 NTP_PAYLOAD = b"\x1b" + b"\0" * 47
 results = []
 _servers = None
@@ -59,7 +64,7 @@ def hits(evs, kind, proxy=None, port=None):
 
 
 def ext_pid():
-    r = subprocess.run(["pgrep", "-f", EXT], capture_output=True, text=True)
+    r = subprocess.run(["pgrep", "-f", re.escape(EXT) + r"\.systemextension/Contents/MacOS/"], capture_output=True, text=True)
     pids = [int(p) for p in r.stdout.split() if p]
     return pids[0] if pids else None
 
@@ -213,6 +218,50 @@ def functional():
         check("T10 stuck proxy handshake is cut after ~20s", False, f"accept={bool(acc)} closed={bool(closed)}")
 
 
+def tree():
+    print("\n== process tree ==")
+    root = os.path.join(WORK, "pbtree")
+    stalled = root + "-stalled"
+    subprocess.run(["swiftc", os.path.join(HERE, "pbtree.swift"), "-o", root], check=True)
+    shutil.copy2(root, stalled)
+    # The listener is independent of the proxy log. A missing event alone cannot prove a direct
+    # connection, and a failed client alone cannot prove that nothing reached the listener.
+    class Greeting(socketserver.BaseRequestHandler):
+        def handle(self):
+            self.server.received += 1
+            self.request.sendall(b"!")
+
+    for host in ("127.0.0.1", "::1"):
+        class Listener(socketserver.TCPServer):
+            address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            received = 0
+
+        with Listener((host, 0), Greeting) as server:
+            port = server.server_address[1]
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                leaf = [sys.executable, "-c", "import socket,sys; s=socket.create_connection((sys.argv[1],int(sys.argv[2])),4); sys.exit(s.recv(1)!=b'!')",
+                        host, str(port)]
+                middle = [sys.executable, "-c", "import subprocess,sys; sys.exit(subprocess.call(sys.argv[1:]))"]
+                for name, prefix, proxy in [("sibling", [], None), ("child", [root], "socks1080"),
+                                            ("grandchild", [root] + middle, "socks1080"),
+                                            ("stalled", [stalled], "socks1082")]:
+                    before, started = server.received, time.time()
+                    rc, _, _ = run(prefix + leaf, timeout=10)
+                    evs = events(started)
+                    delivered = server.received - before
+                    connections = hits(evs, "connect", port=port)
+                    if proxy == "socks1082":
+                        ok = rc != 0 and delivered == 0 and not connections and hits(evs, "accept", proxy)
+                    else:
+                        ok = rc == 0 and delivered == 1 and [e["proxy"] for e in connections] == ([proxy] if proxy else [])
+                    check(f"tree {host} {name}", bool(ok), f"port={port} rc={rc} delivered={delivered} proxy connects={len(connections)}")
+            finally:
+                server.shutdown()
+                worker.join()
+
+
 def replies():
     print("\n== reply parsing ==")
     def banner(name, ip, port, proxy, want):
@@ -354,6 +403,9 @@ def cli():
     app = "/Applications/ProxyBridge.app/Contents/MacOS/ProxyBridge"
     if not os.path.exists(app):
         print("SKIP cli: /Applications/ProxyBridge.app is not installed"); return
+    with open("/Applications/ProxyBridge.app/Contents/Info.plist", "rb") as info:
+        if plistlib.load(info).get("CFBundleIdentifier") != APP_ID:
+            sys.exit("The installed app has a different bundle ID. Check PB_APP_ID before running the CLI tests.")
     if subprocess.run(["pgrep", "-x", "ProxyBridge"], capture_output=True).returncode == 0:
         print("SKIP cli: quit the ProxyBridge app first, the CLI refuses to run next to it"); return
     v = subprocess.run([app, "--cli", "--version"], capture_output=True, text=True)
@@ -392,7 +444,7 @@ def cli():
     scenario("C8 after Ctrl+C curl example.com is no longer redirected", CURL + ["https://example.com"], ("connect", None, None), client_ok=HTTP_OK)
 
 
-SUITES = {"cli": cli, "functional": functional, "replies": replies, "hostnames": hostnames, "stress": stress, "dns": dns, "idle": idle, "leaks": leaks}
+SUITES = {"cli": cli, "tree": tree, "functional": functional, "replies": replies, "hostnames": hostnames, "stress": stress, "dns": dns, "idle": idle, "leaks": leaks}
 DEFAULT = ["functional", "replies", "hostnames", "stress", "dns", "leaks"]
 
 
@@ -408,8 +460,8 @@ def main():
             sys.exit(f"unknown suite {w!r}, see --help")
     build_pbudp()
     start_servers()
-    # every suite but `cli` needs the test rules already active (imported in the app). `cli` activates them itself
-    if any(w.split(":")[0] != "cli" for w in wanted):
+    # CLI activates its own rules. The standalone tree suite needs no external HTTP preflight.
+    if any(w.split(":")[0] not in ("cli", "tree") for w in wanted):
         preflight()
     print("extension:", ext_pid(), snap())
     for w in wanted:

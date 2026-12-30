@@ -18,6 +18,7 @@ struct ProxyRule: Codable {
     // a connection to 127.0.0.0/8 or ::1 only matches rules that opt in. default off, so a `*` rule
     // never starts catching a local proxy tool or a local service by surprise
     var includeLocalhost: Bool = false
+    var includeChildren: Bool = false
 
     enum CodingKeys: String, CodingKey {
         case ruleId
@@ -28,6 +29,7 @@ struct ProxyRule: Codable {
         case action = "ruleAction"
         case enabled
         case includeLocalhost
+        case includeChildren
     }
 
     init(from decoder: Decoder) throws {
@@ -40,9 +42,10 @@ struct ProxyRule: Codable {
         self.action = try container.decode(String.self, forKey: .action)
         self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         self.includeLocalhost = try container.decodeIfPresent(Bool.self, forKey: .includeLocalhost) ?? false
+        self.includeChildren = try container.decodeIfPresent(Bool.self, forKey: .includeChildren) ?? false
     }
 
-    init(ruleId: UInt32, processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: RuleProtocol, action: String, enabled: Bool, includeLocalhost: Bool = false) {
+    init(ruleId: UInt32, processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: RuleProtocol, action: String, enabled: Bool, includeLocalhost: Bool = false, includeChildren: Bool = false) {
         self.ruleId = ruleId
         self.processNames = processNames
         self.targetHosts = targetHosts
@@ -51,6 +54,7 @@ struct ProxyRule: Codable {
         self.action = action
         self.enabled = enabled
         self.includeLocalhost = includeLocalhost
+        self.includeChildren = includeChildren
     }
 
     // 127.0.0.0/8, ::1 and the v4-mapped form of 127.x
@@ -302,8 +306,8 @@ extension ProxyRule {
         // the program is known a rule written with a path (/opt/tool/bin/worker, /Applications/Foo.app/*)
         // is compared with it, and a rule written with a file name with its last part. without the path
         // only the file name is known and a rule with a path cannot match (issue #288).
-        init(bundleId: String, processName: String?, executablePath: String? = nil) {
-            var list = [bundleId]
+        init(bundleId: String?, processName: String?, executablePath: String? = nil) {
+            var list = bundleId.map { [$0] } ?? []
             if let executablePath = executablePath {
                 list.append(executablePath)
             } else if let processName = processName {
@@ -418,6 +422,7 @@ class AppProxyProvider: NETransparentProxyProvider {
     private enum LogEntry {
         case connection(proto: String, process: String, destination: String, port: String, proxy: String)
         case activity(timestamp: String, level: String, message: String)
+        case decision(timestamp: String, message: String, proto: String, process: String, destination: String, port: String, proxy: String)
 
         func toDict() -> [String: String] {
             switch self {
@@ -426,6 +431,10 @@ class AppProxyProvider: NETransparentProxyProvider {
                         "destination": destination, "port": port, "proxy": proxy]
             case let .activity(timestamp, level, message):
                 return ["type": "activity", "timestamp": timestamp, "level": level, "message": message]
+            case let .decision(timestamp, message, proto, process, destination, port, proxy):
+                // Carry the same filter fields so a hidden connection stays hidden in Activity Logs.
+                return ["type": "activity", "timestamp": timestamp, "level": "DEBUG", "message": message,
+                        "protocol": proto, "process": process, "destination": destination, "port": port, "proxy": proxy]
             }
         }
     }
@@ -439,60 +448,8 @@ class AppProxyProvider: NETransparentProxyProvider {
     private let logQueueLock = NSLock()
     private let dateFormatter: ISO8601DateFormatter = ISO8601DateFormatter()
     
-    // cache by pid + pid version so we don't call proc_pidpath on every
-    // connection. the version changes when a pid is reused, so a new process
-    // never inherits the previous owner's name
-    private struct ProcessIdentity {
-        let name: String   // file name of the executable, what the logs show
-        let path: String   // full path of the executable, what a rule with a path is compared with
-    }
-    private var pidCache: [UInt64: ProcessIdentity] = [:]
-    private let pidCacheLock = NSLock()
-    private static let pidCacheMaxSize = 256
-    
-    private func getProcessIdentity(from metaData: NEFlowMetaData) -> ProcessIdentity? {
-        guard let auditTokenData = metaData.sourceAppAuditToken else {
-            return nil
-        }
-        guard auditTokenData.count == MemoryLayout<audit_token_t>.size else {
-            return nil
-        }
-        
-        let (pid, pidVersion) = auditTokenData.withUnsafeBytes { ptr -> (pid_t, UInt32) in
-            guard let baseAddress = ptr.baseAddress else { return (0, 0) }
-            let token = baseAddress.assumingMemoryBound(to: UInt32.self)
-            return (pid_t(token[5]), token[7])
-        }
-        
-        guard pid > 0 else { return nil }
-        let key = (UInt64(UInt32(pid)) << 32) | UInt64(pidVersion)
-        
-        pidCacheLock.lock()
-        if let cached = pidCache[key] {
-            pidCacheLock.unlock()
-            return cached
-        }
-        pidCacheLock.unlock()
+    private let processResolver = ProcessResolver()
 
-        var pathBuffer = [Int8](repeating: 0, count: Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &pathBuffer, UInt32(MAXPATHLEN)) > 0 else {
-            return nil
-        }
-        
-        let fullPath = String(cString: pathBuffer)
-        let identity = ProcessIdentity(name: (fullPath as NSString).lastPathComponent, path: fullPath)
-        
-        // store in cache, evict everything if full - processes rarely hit this
-        pidCacheLock.lock()
-        if pidCache.count >= AppProxyProvider.pidCacheMaxSize {
-            pidCache.removeAll(keepingCapacity: true)
-        }
-        pidCache[key] = identity
-        pidCacheLock.unlock()
-        
-        return identity
-    }
-    
     // guarded by its own lock, the old OSAtomic compare-and-swap setter could
     // silently no-op if the stored value wasn't the exact expected one
     private var _trafficLoggingEnabled = true
@@ -502,7 +459,7 @@ class AppProxyProvider: NETransparentProxyProvider {
         set { trafficLoggingLock.lock(); _trafficLoggingEnabled = newValue; trafficLoggingLock.unlock() }
     }
     
-    private typealias CompiledRule = (rule: ProxyRule, matcher: ProxyRule.Matcher)
+    typealias CompiledRule = (rule: ProxyRule, matcher: ProxyRule.Matcher)
     private var rules: [CompiledRule] = []
     private let rulesLock = NSLock()
     private var nextRuleId: UInt32 = 1
@@ -538,6 +495,9 @@ class AppProxyProvider: NETransparentProxyProvider {
                       (2...Self.maxChainHops).contains(raw.count) else { return nil }
                 hops = raw.compactMap { StoredProxyConfig($0, isHop: true) }
                 guard hops.count == raw.count else { return nil }
+            } else {
+                guard ["socks5", "http"].contains(type.lowercased()), !host.trimmingCharacters(in: .whitespaces).isEmpty,
+                      (1...65535).contains(port) else { return nil }
             }
             self.init(type: type, host: host, port: port,
                       username: dict["proxyUsername"] as? String,
@@ -555,9 +515,9 @@ class AppProxyProvider: NETransparentProxyProvider {
     // problems that would repeat on every connection are reported once per proxy list
     private var warnedKeys = Set<String>()
 
-    private func warnOnce(_ key: String, _ message: String) {
+    private func warnOnce(_ message: String) {
         proxyLock.lock()
-        let isNew = warnedKeys.insert(key).inserted
+        let isNew = warnedKeys.insert(message).inserted
         proxyLock.unlock()
         if isNew { log(message, level: "ERROR") }
     }
@@ -587,6 +547,16 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
 
     override func startProxy(options: [String : Any]?, completionHandler: @escaping (Error?) -> Void) {
+        // Install the same policy as setTreeRules before macOS can deliver
+        // flows to a newly started provider. Legacy starts have no snapshot.
+        do {
+            let initial = try Self.startupRules(options)
+            replaceRules(with: initial)
+            if !initial.isEmpty { log("Preloaded \(initial.count) rules before starting the tunnel") }
+        } catch {
+            completionHandler(error)
+            return
+        }
         let settings = NETransparentProxyNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
         
         let allTrafficRule = NENetworkRule(
@@ -646,6 +616,10 @@ class AppProxyProvider: NETransparentProxyProvider {
         for a in all {
             a.release()
         }
+        proxyLock.lock()
+        storedProxyConfigs.removeAll()
+        warnedKeys.removeAll()
+        proxyLock.unlock()
         completionHandler()
     }
     
@@ -812,8 +786,9 @@ class AppProxyProvider: NETransparentProxyProvider {
                           let config = StoredProxyConfig(configDict) else { continue }
                     storedProxyConfigs[id] = config
                 }
+                let count = storedProxyConfigs.count
                 proxyLock.unlock()
-                log("Proxy configs updated: \(storedProxyConfigs.count) config(s)")
+                log("Proxy configs updated: \(count) config(s)")
             }
             completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "ok"]))
 
@@ -835,7 +810,8 @@ class AppProxyProvider: NETransparentProxyProvider {
                     "protocol": rule.ruleProtocol.rawValue,
                     "action": rule.action,
                     "enabled": rule.enabled,
-                    "includeLocalhost": rule.includeLocalhost
+                    "includeLocalhost": rule.includeLocalhost,
+                    "includeChildren": rule.includeChildren
                 ]
                 completionHandler?(try? JSONSerialization.data(withJSONObject: response))
             } else {
@@ -843,7 +819,7 @@ class AppProxyProvider: NETransparentProxyProvider {
                 completionHandler?(try? JSONSerialization.data(withJSONObject: response))
             }
         
-        case "setRules":
+        case "setRules", "setTreeRules":
             // replace the whole rule list in one step. the old way was clearRules
             // followed by one addRule per rule, and any connection that arrived
             // in between was matched against a half-built list (so it went direct)
@@ -851,22 +827,13 @@ class AppProxyProvider: NETransparentProxyProvider {
                 completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "error", "message": "Invalid rules payload"]))
                 return
             }
-            var built: [CompiledRule] = []
-            built.reserveCapacity(raw.count)
-            for dict in raw {
-                guard let ruleData = try? JSONSerialization.data(withJSONObject: dict),
-                      let rule = try? JSONDecoder().decode(ProxyRule.self, from: ruleData) else { continue }
-                built.append((rule, ProxyRule.Matcher(rule)))
+            guard let built = Self.compileRules(raw, requiresTree: action == "setTreeRules") else {
+                completionHandler?(try? JSONSerialization.data(withJSONObject: ["status": "error", "message": "Invalid process tree rules"]))
+                return
             }
-            rulesLock.lock()
-            rules = built.map { item in
-                var rule = item.rule
-                rule.ruleId = nextRuleId
-                nextRuleId += 1
-                return (rule, item.matcher)
-            }
-            rulesLock.unlock()
-            let response: [String: Any] = ["status": "ok", "count": built.count, "skipped": raw.count - built.count]
+            replaceRules(with: built)
+            let response: [String: Any] = ["status": "ok", "count": built.count, "skipped": raw.count - built.count,
+                                            "supportsIncludeChildren": true]
             completionHandler?(try? JSONSerialization.data(withJSONObject: response))
 
         case "clearRules":
@@ -908,154 +875,134 @@ class AppProxyProvider: NETransparentProxyProvider {
     }
     
     private func handleTCPFlow(_ flow: NEAppProxyTCPFlow) -> Bool {
-        let metaData = flow.metaData
-        let processPath = metaData.sourceAppSigningIdentifier
-        
-        // never proxy our own traffic, it would loop
-        if processPath == "com.interceptsuite.ProxyBridge" || processPath == "com.interceptsuite.ProxyBridge.extension" {
-            return false
+        let endpoint = flow.remoteEndpoint as? NWHostEndpoint
+        let host = endpoint?.hostname ?? String(describing: flow.remoteEndpoint)
+        let port = endpoint.flatMap { UInt16($0.port) } ?? 0
+        return routeFlow(flow, host: host, port: port, proto: .tcp) { config, _ in
+            proxyTCPFlow(flow, destination: host, port: port, config: config)
         }
+    }
 
-        let remoteEndpoint = flow.remoteEndpoint
-        var destination = ""
-        var portNum: UInt16 = 0
-        var portStr = ""
-        
-        if let remoteHost = remoteEndpoint as? NWHostEndpoint {
-            destination = remoteHost.hostname
-            portStr = remoteHost.port
-            portNum = UInt16(portStr) ?? 0
-        } else {
-            destination = String(describing: remoteEndpoint)
-            portStr = "unknown"
-        }
-        
-        let identity = getProcessIdentity(from: metaData)
-        let processName = identity?.name
-        let displayName = processName ?? processPath
-        
-        // domains that resolved to this ip (from the dns proxy), used for domain
-        // rules and to show the hostname in the log instead of the raw ip
-        let domains = DNSMapStore.shared.domains(forIP: destination)
-        let logDest = domains.first ?? destination
-
-        // rules are always evaluated. a proxy config is only needed by a rule that
-        // routes to one, BLOCK and DIRECT rules work without any (they used to be
-        // skipped whenever no proxy was configured, so a lone BLOCK rule did nothing)
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: destination, port: portNum, connectionProtocol: .tcp, checkIpPort: true, domains: domains)
-
-        if let rule = matchedRule {
-            switch rule.action {
-            case "DIRECT":
-                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct")
-                return false
-            case "BLOCK":
-                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "BLOCK")
-                flow.closeReadWithError(nil)
-                flow.closeWriteWithError(nil)
-                return true
-            default:
-                proxyLock.lock()
-                let config = storedProxyConfigs[rule.action]
-                proxyLock.unlock()
-                guard let config = config else {
-                    // rule points at a proxy that no longer exists. it still goes
-                    // direct, but say so instead of leaking silently
-                    warnOnce("missing:\(rule.action)", "A rule routes to a proxy that no longer exists, its traffic is going direct")
-                    sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct")
-                    return false
-                }
-                sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: proxyLabel(config))
-                proxyTCPFlow(flow, destination: destination, port: portNum, config: config)
-                return true
+    // macOS normally supplies the connected peer or first sendto destination. As before, this
+    // decision is per socket, not per datagram.
+    func handleUDPFlow(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) -> Bool {
+        routeFlow(flow, host: host, port: port, proto: .udp) { config, displayName in
+            flow.open(withLocalEndpoint: nil) { [weak self] error in
+                guard error == nil, let self else { return }
+                self.proxyUDPFlowViaSOCKS5(flow, displayName: displayName, socksHost: config.host,
+                    socksPort: config.port, username: config.username, password: config.password)
             }
-        } else {
-            sendLogToApp(protocol: "TCP", process: displayName, destination: logDest, port: portStr, proxy: "Direct (no rule)")
+        }
+    }
+
+    // Both entry points must make the same ownership decision. Returning false from a transparent
+    // provider releases the connection to the normal network, including when a proxy is missing.
+    enum FlowRoute {
+        case direct
+        case block
+        case proxy(StoredProxyConfig)
+        case unavailable(String)
+
+        init(rule: ProxyRule?, proto: RuleProtocol, lookup: (String) -> StoredProxyConfig?) {
+            guard let rule, rule.action != "DIRECT" else { self = .direct; return }
+            guard rule.action != "BLOCK" else { self = .block; return }
+            guard let config = lookup(rule.action) else {
+                self = .unavailable("A rule references a missing proxy. Matching connections are blocked.")
+                return
+            }
+            guard proto != .udp || config.type.lowercased() == "socks5" else {
+                self = .unavailable("HTTP proxies and chains cannot carry UDP. Matching UDP flows are blocked.")
+                return
+            }
+            self = .proxy(config)
+        }
+    }
+
+    private func routeFlow(_ flow: NEAppProxyFlow, host: String, port: UInt16, proto: RuleProtocol,
+                           forward: (StoredProxyConfig, String) -> Void) -> Bool {
+        let signingID = flow.metaData.sourceAppSigningIdentifier
+        // Never proxy our own traffic, it would loop.
+        if signingID == "com.interceptsuite.ProxyBridge" || signingID == "com.interceptsuite.ProxyBridge.extension" {
             return false
         }
+
+        let token = ProcessResolver.Token(flow.metaData.sourceAppAuditToken)
+        let source = processResolver.source(token, signingID: signingID)
+        let known = proto == .tcp || (!host.isEmpty && port != 0)
+        let domains = known ? DNSMapStore.shared.domains(forIP: host) : []
+        let logDest = known ? (domains.first ?? host) : "unknown"
+        let logPort = port == 0 ? "unknown" : String(port)
+
+        rulesLock.lock()
+        let currentRules = rules
+        rulesLock.unlock()
+        var issue: String?
+        let match = Self.findMatchingRule(in: currentRules, process: source.process, destination: host,
+            port: port, connectionProtocol: proto, checkIpPort: known, domains: domains) {
+            let result = processResolver.ancestors(of: token)
+            issue = result.issue
+            return result.ancestors
+        }
+
+        let route = FlowRoute(rule: match?.rule, proto: proto) { id in
+            proxyLock.lock()
+            defer { proxyLock.unlock() }
+            return storedProxyConfigs[id]
+        }
+        func record(_ label: @autoclosure () -> String, connection: Bool = true) {
+            guard trafficLoggingEnabled else { return }
+            let proxy = label()
+            if match?.rule.includeChildren == true || issue != nil {
+                let detail = Self.matchDescription(source: source, match: match, issue: issue)
+                appendLog(.decision(timestamp: dateFormatter.string(from: Date()),
+                    message: "\(proto.rawValue) \(logDest):\(logPort) \(detail) → \(proxy)",
+                    proto: proto.rawValue, process: source.name, destination: logDest, port: logPort, proxy: proxy))
+            }
+            if connection {
+                appendLog(.connection(proto: proto.rawValue, process: source.name, destination: logDest, port: logPort, proxy: proxy))
+            }
+        }
+
+        switch route {
+        case .direct:
+            // Suppress unrelated mDNS/NTP traffic if no proxy can handle UDP.
+            if proto == .udp && match == nil {
+                proxyLock.lock()
+                let hasSocks5 = storedProxyConfigs.values.contains { $0.type.lowercased() == "socks5" }
+                proxyLock.unlock()
+                record("Direct (no rule)", connection: hasSocks5)
+            } else {
+                record(match == nil ? "Direct (no rule)" : "Direct")
+            }
+            return false
+        case .block:
+            record("BLOCK")
+            flow.closeReadWithError(nil)
+            flow.closeWriteWithError(nil)
+        case .unavailable(let reason):
+            warnOnce(reason)
+            record("BLOCK")
+            flow.closeReadWithError(FlowFailure.proxyUnreachable)
+            flow.closeWriteWithError(FlowFailure.proxyUnreachable)
+        case .proxy(let config):
+            // UDP logs individual destinations as datagrams arrive.
+            if proto == .tcp { record(proxyLabel(config)) }
+            else { record("SOCKS5", connection: false) }
+            forward(config, source.name)
+        }
+        return true
     }
 
     // human readable label for the connection log, e.g. SOCKS5 127.0.0.1:1080
     private func proxyLabel(_ config: StoredProxyConfig) -> String {
         config.route.map { "\($0.type.uppercased()) \($0.host):\($0.port)" }.joined(separator: " > ")
     }
-    
-    // host and port are the destination the flow started with: the peer of a connected socket, or the first datagram's
-    // destination of a socket that uses sendto. the rule is decided once, so a socket that later sends elsewhere keeps
-    // that decision. host is empty when macOS gave no destination, then the rule is matched on the app alone, as before
-    func handleUDPFlow(_ flow: NEAppProxyUDPFlow, host: String, port: UInt16) -> Bool {
-        let metaData = flow.metaData
-        let processPath = metaData.sourceAppSigningIdentifier
-        let identity = getProcessIdentity(from: metaData)
-        let processName = identity?.name
-        let displayName = processName ?? processPath
-        
-        if processPath == "com.interceptsuite.ProxyBridge" || processPath == "com.interceptsuite.ProxyBridge.extension" {
-            return false
-        }
-        
-        // rules first: udp BLOCK and DIRECT need no proxy at all. only a rule that
-        // sends udp through a proxy needs a socks5 one (http proxies can't carry udp)
-        proxyLock.lock()
-        let hasAnySocks5 = storedProxyConfigs.values.contains { $0.type.lowercased() == "socks5" }
-        proxyLock.unlock()
 
-        let known = !host.isEmpty && port != 0
-        let domains = known ? DNSMapStore.shared.domains(forIP: host) : []
-        let logDest = known ? (domains.first ?? host) : "unknown"
-        let logPort = known ? String(port) : "unknown"
-        let matchedRule = findMatchingRule(bundleId: processPath, processName: processName, executablePath: identity?.path, destination: host, port: port, connectionProtocol: .udp, checkIpPort: known, domains: domains)
-
-        if let rule = matchedRule {
-            let action = rule.action
-            switch action {
-            case "DIRECT":
-                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "Direct")
-                return false
-            case "BLOCK":
-                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "BLOCK")
-                // a handled flow that is never closed stays pinned in the extension
-                flow.closeReadWithError(nil)
-                flow.closeWriteWithError(nil)
-                return true
-            default:
-                proxyLock.lock()
-                let matched = storedProxyConfigs[action]
-                proxyLock.unlock()
-                guard let socks5Config = matched else {
-                    warnOnce("missing:\(action)", "A rule routes to a proxy that no longer exists, its traffic is going direct")
-                    return false
-                }
-                guard socks5Config.type.lowercased() == "socks5" else {
-                    warnOnce("udp-http:\(action)", "UDP can't go through an HTTP proxy or a chain, UDP traffic for that rule is going direct")
-                    return false
-                }
-                flow.open(withLocalEndpoint: nil) { [weak self] error in
-                    guard let self = self else { return }
-                    // a closed flow here is normal churn (quic opening and dropping
-                    // udp/443 flows constantly), nothing to do and not worth logging
-                    if error != nil {
-                        return
-                    }
-                    // pass the resolved display name (curl), not the raw signing id (curl-<hash>)
-                    self.proxyUDPFlowViaSOCKS5(flow, displayName: displayName, socksHost: socks5Config.host, socksPort: socks5Config.port, username: socks5Config.username, password: socks5Config.password)
-                }
-                return true
-            }
-        } else {
-            // no rule matched. as before, only log it when udp proxying is possible
-            // at all, otherwise every mDNS/NTP flow would fill the log
-            if hasAnySocks5 {
-                sendLogToApp(protocol: "UDP", process: displayName, destination: logDest, port: logPort, proxy: "Direct (no rule)")
-            }
-            return false
-        }
-    }
-    
     // handshake failed before an association existed, so drop the control
     // connection and close the flow instead of leaking them
-    private func failUDPHandshake(_ clientFlow: NEAppProxyUDPFlow, _ tcpConnection: NWTCPConnection, _ reason: String) {
-        log(reason, level: "ERROR")
+    private func failUDPHandshake(_ clientFlow: NEAppProxyUDPFlow, _ tcpConnection: NWTCPConnection, _ reason: String, once: Bool = false) {
+        guard completeHandshake(tcpConnection) else { return }
+        if once { warnOnce(reason) } else { log(reason, level: "ERROR") }
         tcpConnection.cancel()
         clientFlow.closeReadWithError(nil)
         clientFlow.closeWriteWithError(nil)
@@ -1169,14 +1116,14 @@ class AppProxyProvider: NETransparentProxyProvider {
                 case .rejected(let rep):
                     self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP ASSOCIATE rejected, REP=0x\(String(format: "%02x", rep)) (\(self.socksReplyReason(rep)))")
                 case .success(let data):
-                    let (parsedHost, relayPort) = self.parseSOCKS5Address(from: data, offset: 3)
-                    // many socks servers reply 0.0.0.0 meaning "reuse the control connection host"
-                    let relayHost = (parsedHost == "0.0.0.0" || parsedHost == "::" || parsedHost.isEmpty) ? socksHost : parsedHost
-                    guard relayPort != 0 else {
-                        self.failUDPHandshake(clientFlow, tcpConnection, "SOCKS5 UDP ASSOCIATE returned no relay port")
-                        return
+                    let peer = (tcpConnection.remoteAddress as? NWHostEndpoint)?.hostname ?? socksHost
+                    switch SOCKS5UDPRelay.parse(data, controlHost: peer) {
+                    case .failure(let error):
+                        self.failUDPHandshake(clientFlow, tcpConnection, error.rawValue, once: true)
+                    case .success(let relay):
+                        self.relayUDPThroughSOCKS5(clientFlow: clientFlow, relayHost: relay.host, relayPort: relay.port,
+                                                  tcpConnection: tcpConnection, displayName: displayName)
                     }
-                    self.relayUDPThroughSOCKS5(clientFlow: clientFlow, relayHost: relayHost, relayPort: relayPort, tcpConnection: tcpConnection, displayName: displayName)
                 }
             }
         }
@@ -1275,38 +1222,6 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
     }
 
-    private func parseSOCKS5Address(from data: Data, offset: Int) -> (String, UInt16) {
-        guard data.count > offset else { return ("0.0.0.0", 0) }
-        let atyp = data[offset]
-
-        if atyp == 0x01 {
-            guard data.count >= offset + 7 else { return ("0.0.0.0", 0) }
-            let ip = "\(data[offset+1]).\(data[offset+2]).\(data[offset+3]).\(data[offset+4])"
-            let port = (UInt16(data[offset+5]) << 8) | UInt16(data[offset+6])
-            return (ip, port)
-        } else if atyp == 0x04 {
-            guard data.count >= offset + 19 else { return ("0.0.0.0", 0) }
-            var ipv6Parts: [String] = []
-            for i in 0..<8 {
-                let idx = offset + 1 + (i * 2)
-                let part = (UInt16(data[idx]) << 8) | UInt16(data[idx+1])
-                ipv6Parts.append(String(format: "%x", part))
-            }
-            let ip = ipv6Parts.joined(separator: ":")
-            let port = (UInt16(data[offset+17]) << 8) | UInt16(data[offset+18])
-            return (ip, port)
-        } else if atyp == 0x03 {
-            guard data.count >= offset + 2 else { return ("0.0.0.0", 0) }
-            let len = Int(data[offset+1])
-            guard data.count >= offset + 2 + len + 2 else { return ("0.0.0.0", 0) }
-            let domain = String(data: data[(offset+2)..<(offset+2+len)], encoding: .utf8) ?? "unknown"
-            let port = (UInt16(data[offset+2+len]) << 8) | UInt16(data[offset+2+len+1])
-            return (domain, port)
-        }
-
-        return ("0.0.0.0", 0)
-    }
-    
     private func relayUDPThroughSOCKS5(clientFlow: NEAppProxyUDPFlow, relayHost: String, relayPort: UInt16, tcpConnection: NWTCPConnection, displayName: String) {
         guard completeHandshake(tcpConnection) else { return }
         let relayEndpoint = NWHostEndpoint(hostname: relayHost, port: String(relayPort))
@@ -1882,19 +1797,74 @@ class AppProxyProvider: NETransparentProxyProvider {
         }
     }
     
-    private func findMatchingRule(bundleId: String, processName: String?, executablePath: String? = nil, destination: String, port: UInt16, connectionProtocol: RuleProtocol, checkIpPort: Bool, domains: [String] = []) -> ProxyRule? {
-        rulesLock.lock()
-        let currentRules = rules
-        rulesLock.unlock()
-        if currentRules.isEmpty { return nil }
+    static func startupRules(_ options: [String: Any]?) throws -> [CompiledRule] {
+        guard let snapshot = options?["initialTreeRules"] else { return [] }
+        guard let data = snapshot as? Data,
+              let raw = try JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let built = compileRules(raw, requiresTree: true) else {
+            throw CocoaError(.propertyListReadCorrupt)
+        }
+        return built
+    }
 
-        let flowProcess = ProxyRule.FlowProcess(bundleId: bundleId, processName: processName, executablePath: executablePath)
+    private func replaceRules(with built: [CompiledRule]) {
+        rulesLock.lock()
+        defer { rulesLock.unlock() }
+        rules = built.map { item in
+            var rule = item.rule
+            rule.ruleId = nextRuleId
+            nextRuleId += 1
+            return (rule, item.matcher)
+        }
+    }
+
+    // Validate before taking the rules lock. Never replace a working list with an incomplete
+    // tree policy. Ordinary updates keep the old behavior of reporting skipped rules.
+    static func compileRules(_ raw: [[String: Any]], requiresTree: Bool) -> [CompiledRule]? {
+        var built: [CompiledRule] = []
+        built.reserveCapacity(raw.count)
+        for dict in raw {
+            guard let ruleData = try? JSONSerialization.data(withJSONObject: dict),
+                  let rule = try? JSONDecoder().decode(ProxyRule.self, from: ruleData) else { continue }
+            built.append((rule, ProxyRule.Matcher(rule)))
+        }
+        if requiresTree && !built.contains(where: { $0.rule.enabled && $0.rule.includeChildren }) { return nil }
+        if built.count != raw.count && (requiresTree || raw.contains { $0["includeChildren"] as? Bool == true }) { return nil }
+        return built
+    }
+
+    struct RuleMatch {
+        let rule: ProxyRule
+        let position: Int
+        var ancestor: ProcessIdentity?
+    }
+
+    // Only the app's opt-in traffic log sees this, never the persistent system log.
+    static func matchDescription(source: ProcessIdentity, match: RuleMatch?, issue: String?) -> String {
+        var text = "source=\(source.name)[\(source.pid)]"
+        if let parent = match?.ancestor {
+            text += " ancestor=\(parent.name)[\(parent.pid)]"
+        }
+        if let match {
+            text += " rule=#\(match.position) (\(match.rule.processNames.prefix(120))) action=\(match.rule.action)"
+        } else {
+            text += " no rule, direct"
+        }
+        if let issue { text += " (ancestry stopped: \(issue))" }
+        return text
+    }
+
+    static func findMatchingRule(in currentRules: [CompiledRule], process: ProxyRule.FlowProcess,
+                                 destination: String, port: UInt16, connectionProtocol: RuleProtocol,
+                                 checkIpPort: Bool, domains: [String], ancestors: () -> [ProcessIdentity]) -> RuleMatch? {
+        if currentRules.isEmpty { return nil }
         let domainChars = domains.map { (name: $0, chars: Array($0)) }
 
-        var wildcardRule: ProxyRule? = nil
+        var wildcardRule: RuleMatch?
+        var parents: [ProcessIdentity]?
         let isLoopbackDestination = checkIpPort && ProxyRule.isLoopback(destination)
 
-        for (rule, m) in currentRules {
+        for (index, (rule, m)) in currentRules.enumerated() {
             guard rule.enabled else { continue }
 
             // a loopback destination only matches rules that opt in (loopback udp is never delivered, see startProxy)
@@ -1908,27 +1878,33 @@ class AppProxyProvider: NETransparentProxyProvider {
                 if m.hasHostFilter || m.hasPortFilter {
                     // no destination known, so a filtered wildcard can't match
                     if checkIpPort, m.matchesHost(ip: destination, domains: domainChars), m.matchesPort(port) {
-                        return rule
+                        return RuleMatch(rule: rule, position: index + 1)
                     }
                     continue
                 }
 
                 // pure wildcard, keep the first one as a fallback
                 if wildcardRule == nil {
-                    wildcardRule = rule
+                    wildcardRule = RuleMatch(rule: rule, position: index + 1)
                 }
                 continue
             }
 
-            if m.matchesProcess(flowProcess) {
-                if checkIpPort {
-                    if m.matchesHost(ip: destination, domains: domainChars) && m.matchesPort(port) {
-                        return rule
-                    }
-                } else {
-                    // no destination known: matches on the process alone
-                    return rule
-                }
+            let matchesSelf = m.matchesProcess(process)
+            guard matchesSelf || rule.includeChildren else { continue }
+            if checkIpPort {
+                guard m.matchesPort(port), m.matchesHost(ip: destination, domains: domainChars) else { continue }
+            } else if rule.includeChildren && (m.hasHostFilter || m.hasPortFilter) {
+                // Preserve the app-only UDP fallback for old rules. Never infer a filtered tree
+                // match when the initial peer is unknown.
+                continue
+            }
+            if matchesSelf { return RuleMatch(rule: rule, position: index + 1) }
+
+            // Check ancestors within this rule, before trying the next rule. Resolve once per flow.
+            if parents == nil { parents = ancestors() }
+            if let parent = parents?.first(where: { m.matchesProcess($0.process) }) {
+                return RuleMatch(rule: rule, position: index + 1, ancestor: parent)
             }
         }
 

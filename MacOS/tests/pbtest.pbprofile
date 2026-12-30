@@ -175,6 +175,28 @@
       "protocol": "TCP",
       "targetHosts": "192.0.2.50",
       "targetPorts": "22"
+    },
+    {
+      "action": "pbtest-socks-1080",
+      "enabled": true,
+      "includeChildren": true,
+      "includeLocalhost": true,
+      "name": "Process tree",
+      "processNames": "pbtree",
+      "protocol": "TCP",
+      "targetHosts": "localhost",
+      "targetPorts": "*"
+    },
+    {
+      "action": "pbtest-socks-1082",
+      "enabled": true,
+      "includeChildren": true,
+      "includeLocalhost": true,
+      "name": "Process tree with stalled proxy",
+      "processNames": "pbtree-stalled",
+      "protocol": "TCP",
+      "targetHosts": "localhost",
+      "targetPorts": "*"
     }
   ],
   "runAtStartup": false,

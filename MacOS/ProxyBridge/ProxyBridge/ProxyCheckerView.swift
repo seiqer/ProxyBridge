@@ -5,6 +5,7 @@ import Darwin
 struct ProxyCheckerView: View {
     let config: ProxyBridgeViewModel.ProxyConfig
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @StateObject private var model: ProxyCheckerModel
 
     init(config: ProxyBridgeViewModel.ProxyConfig) {
@@ -35,7 +36,7 @@ struct ProxyCheckerView: View {
             Divider()
 
             ScrollView {
-                Text(model.log)
+                Text(verbatim: model.log(in: language))
                     .font(.system(.body, design: .monospaced))
                     .textSelection(.enabled)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -48,7 +49,15 @@ struct ProxyCheckerView: View {
 }
 
 final class ProxyCheckerModel: ObservableObject {
-    @Published var log = ""
+    // Keep the measured results when the user switches languages. Rendering
+    // them again never opens another connection or changes the test target.
+    private typealias ResultText = (AppLanguage) -> String
+    @Published private var lines: [ResultText] = []
+
+    func log(in language: AppLanguage) -> String {
+        lines.map { $0(language) }.joined(separator: "\n")
+    }
+
     @Published var targetHost = "www.google.com"
     @Published var targetPort = "80"
     @Published var isRunning = false
@@ -62,7 +71,7 @@ final class ProxyCheckerModel: ObservableObject {
     func run() {
         guard !isRunning else { return }
         isRunning = true
-        log = ""
+        lines.removeAll()
         let host = targetHost.trimmingCharacters(in: .whitespaces)
         let port = Int(targetPort) ?? 80
         DispatchQueue.global().async {
@@ -71,8 +80,12 @@ final class ProxyCheckerModel: ObservableObject {
         }
     }
 
-    private func line(_ text: String) {
-        DispatchQueue.main.async { self.log += text + "\n" }
+    private func line(_ key: String) {
+        line { $0.text(key) }
+    }
+
+    private func line(_ render: @escaping ResultText) {
+        DispatchQueue.main.async { self.lines.append(render) }
     }
 
     private func performTests(targetHost: String, targetPort: Int) {
@@ -81,10 +94,11 @@ final class ProxyCheckerModel: ObservableObject {
         let isSocks5 = config.type.lowercased() == "socks5"
         let hasAuth = config.username != nil && config.password != nil
 
-        line("Proxy:    \(proxyHost):\(proxyPort)")
-        line("Protocol: \(config.type.uppercased())")
-        line("Auth:     \(hasAuth ? "yes" : "no")")
-        line("Target:   \(targetHost):\(targetPort)")
+        line { $0.format("Proxy:    %@", "\(proxyHost):\(proxyPort)") }
+        let proto = config.type.uppercased()
+        line { $0.format("Protocol: %@", proto) }
+        line { $0.format("Auth:     %@", $0.text(hasAuth ? "yes" : "no")) }
+        line { $0.format("Target:   %@", "\(targetHost):\(targetPort)") }
         line("")
 
         // Test 1 - reach the proxy
@@ -96,7 +110,7 @@ final class ProxyCheckerModel: ObservableObject {
             line("Testing finished: proxy is not reachable.")
             return
         }
-        line(String(format: "  Connection established (%.0f ms)", ms1))
+        line { $0.format("  Connection established (%.0f ms)", ms1) }
         line("  Test 1 passed")
         line("")
 
@@ -107,23 +121,23 @@ final class ProxyCheckerModel: ObservableObject {
             if socks5Handshake(fd1, hasAuth: hasAuth) {
                 let (ok, reason) = socks5Connect(fd1, host: targetHost, port: targetPort)
                 connected = ok
-                if !ok { line("  SOCKS5 CONNECT failed: \(reason)") }
+                if !ok { line { $0.format("  SOCKS5 CONNECT failed: %@", reason($0)) } }
             } else {
                 line("  SOCKS5 handshake or auth failed")
             }
         } else {
             let (ok, firstLine) = httpConnect(fd1, host: targetHost, port: targetPort)
             connected = ok
-            if !ok { line("  HTTP CONNECT failed: \(firstLine)") }
+            if !ok { line { $0.format("  HTTP CONNECT failed: %@", firstLine($0)) } }
         }
 
         if connected {
             let request = "GET / HTTP/1.0\r\nHost: \(targetHost)\r\nConnection: close\r\n\r\n"
             _ = sendAll(fd1, Array(request.utf8))
             let response = String(bytes: recvBytes(fd1, 512), encoding: .utf8) ?? ""
-            let status = response.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init) ?? "no response"
-            line("  Connection to \(targetHost):\(targetPort) established through the proxy")
-            line("  Page loaded: \(status)")
+            let status = response.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init)
+            line { $0.format("  Connection to %@ established through the proxy", "\(targetHost):\(targetPort)") }
+            line { $0.format("  Page loaded: %@", status ?? $0.text("no response")) }
             line("  Test 2 passed")
         } else {
             line("  Test 2 failed")
@@ -134,7 +148,7 @@ final class ProxyCheckerModel: ObservableObject {
         // Test 3 - latency (fresh connect to the proxy)
         line("Test 3: Proxy server latency")
         if let (fd3, ms3) = openConnection(host: proxyHost, port: proxyPort) {
-            line(String(format: "  Latency = %.0f ms", ms3))
+            line { $0.format("  Latency = %.0f ms", ms3) }
             line("  Test 3 passed")
             Darwin.close(fd3)
         } else {
@@ -150,10 +164,10 @@ final class ProxyCheckerModel: ObservableObject {
                 if socks5Handshake(fd4, hasAuth: hasAuth) {
                     let (granted, info) = socks5UDPAssociate(fd4)
                     if granted {
-                        line("  UDP ASSOCIATE granted; relay = \(info)")
+                        line { $0.format("  UDP ASSOCIATE granted; relay = %@", info($0)) }
                         line("  UDP is supported by this proxy")
                     } else {
-                        line("  UDP ASSOCIATE rejected: \(info)")
+                        line { $0.format("  UDP ASSOCIATE rejected: %@", info($0)) }
                         line("  UDP is not supported by this proxy")
                     }
                 } else {
@@ -252,22 +266,22 @@ final class ProxyCheckerModel: ObservableObject {
         return false
     }
 
-    private func socks5Connect(_ fd: Int32, host: String, port: Int) -> (Bool, String) {
+    private func socks5Connect(_ fd: Int32, host: String, port: Int) -> (Bool, ResultText) {
         var req: [UInt8] = [0x05, 0x01, 0x00, 0x03, UInt8(min(host.utf8.count, 255))]
         req += Array(host.utf8.prefix(255))
         req.append(UInt8(port >> 8))
         req.append(UInt8(port & 0xFF))
-        guard sendAll(fd, req), let head = recvExact(fd, 4), head[0] == 0x05 else { return (false, "no reply") }
-        if head[1] != 0x00 { return (false, "REP=0x\(hex(head[1])) (\(socksReason(head[1])))") }
-        return (consumeBoundAddress(fd, atyp: head[3]) != nil, "")
+        guard sendAll(fd, req), let head = recvExact(fd, 4), head[0] == 0x05 else { return (false, { $0.text("no reply") }) }
+        if head[1] != 0x00 { return (false, socksFailure(head[1])) }
+        return (consumeBoundAddress(fd, atyp: head[3]) != nil, { $0.text("bad reply") })
     }
 
-    private func socks5UDPAssociate(_ fd: Int32) -> (Bool, String) {
+    private func socks5UDPAssociate(_ fd: Int32) -> (Bool, ResultText) {
         let req: [UInt8] = [0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
-        guard sendAll(fd, req), let head = recvExact(fd, 4), head[0] == 0x05 else { return (false, "no reply") }
-        if head[1] != 0x00 { return (false, "REP=0x\(hex(head[1])) (\(socksReason(head[1])))") }
-        guard let relay = consumeBoundAddress(fd, atyp: head[3]) else { return (false, "bad reply") }
-        return (true, relay)
+        guard sendAll(fd, req), let head = recvExact(fd, 4), head[0] == 0x05 else { return (false, { $0.text("no reply") }) }
+        if head[1] != 0x00 { return (false, socksFailure(head[1])) }
+        guard let relay = consumeBoundAddress(fd, atyp: head[3]) else { return (false, { $0.text("bad reply") }) }
+        return (true, { _ in relay })
     }
 
     // reads the bound address + port that follows a SOCKS5 reply header, returns "host:port"
@@ -296,7 +310,7 @@ final class ProxyCheckerModel: ObservableObject {
 
     // MARK: - HTTP CONNECT
 
-    private func httpConnect(_ fd: Int32, host: String, port: Int) -> (Bool, String) {
+    private func httpConnect(_ fd: Int32, host: String, port: Int) -> (Bool, ResultText) {
         let target = host.contains(":") ? "[\(host)]" : host
         var req = "CONNECT \(target):\(port) HTTP/1.1\r\nHost: \(target):\(port)\r\n"
         if let u = config.username, let p = config.password {
@@ -304,13 +318,19 @@ final class ProxyCheckerModel: ObservableObject {
             req += "Proxy-Authorization: Basic \(cred)\r\n"
         }
         req += "\r\n"
-        guard sendAll(fd, Array(req.utf8)) else { return (false, "write failed") }
+        guard sendAll(fd, Array(req.utf8)) else { return (false, { $0.text("write failed") }) }
         let response = String(bytes: recvBytes(fd, 1024), encoding: .utf8) ?? ""
-        let firstLine = response.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init) ?? "no response"
-        return (response.contains(" 200"), firstLine)
+        let firstLine = response.split(whereSeparator: { $0 == "\r" || $0 == "\n" }).first.map(String.init)
+        return (response.contains(" 200"), { firstLine ?? $0.text("no response") })
     }
 
     private func hex(_ b: UInt8) -> String { String(format: "%02x", b) }
+
+    private func socksFailure(_ code: UInt8) -> ResultText {
+        let number = hex(code)
+        let reason = socksReason(code)
+        return { "REP=0x\(number) (\($0.text(reason)))" }
+    }
 
     private func socksReason(_ rep: UInt8) -> String {
         switch rep {

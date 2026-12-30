@@ -4,6 +4,7 @@ struct ProxySettingsView: View {
     @ObservedObject var viewModel: ProxyBridgeViewModel
     @Environment(\.dismiss) private var dismiss
 
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @State private var showAddProxy = false
     @State private var showAddChain = false
     @State private var editingConfig: ProxyBridgeViewModel.ProxyConfig?
@@ -121,12 +122,12 @@ struct ProxySettingsView: View {
                             .foregroundColor(isDefault ? .yellow : .secondary)
                     }
                     .buttonStyle(.borderless)
-                    .help(isDefault ? "This is the default proxy" : "Make this the default proxy")
+                    .help(language.text(isDefault ? "This is the default proxy" : "Make this the default proxy"))
                 }
                 .width(54)
 
                 TableColumn("Type") { config in
-                    Text(config.type.uppercased())
+                    Text(config.isChain ? language.text("CHAIN") : config.type.uppercased())
                         .foregroundColor(typeColor(config.type))
                         .fontWeight(.semibold)
                 }
@@ -186,6 +187,8 @@ struct ProxySettingsView: View {
 
     private var footerButtons: some View {
         HStack {
+            LanguagePicker(language: $language)
+                .fixedSize()
             Spacer()
             Button("Done") { dismiss() }
                 .keyboardShortcut(.defaultAction)
@@ -204,21 +207,21 @@ struct ProxySettingsView: View {
     private var removalMessage: String {
         var parts: [String] = []
         if impact.deletedChains > 0 {
-            parts.append("\(impact.deletedChains) chain\(impact.deletedChains == 1 ? " has" : "s have") fewer than \(ProxyChain.minHops) proxies left and will be deleted")
+            parts.append(language.format("remove.chains", impact.deletedChains, ProxyChain.minHops))
         }
         if impact.shortenedChains > 0 {
-            parts.append("\(impact.shortenedChains) other chain\(impact.shortenedChains == 1 ? " loses" : "s lose") this proxy")
+            parts.append(language.format("remove.hops", impact.shortenedChains))
         }
         if impact.rules > 0 {
-            parts.append("\(impact.rules) rule\(impact.rules == 1 ? "" : "s") that use\(impact.rules == 1 ? "s" : "") this proxy or those chains will be set to Direct, so that traffic stops going through a proxy")
+            parts.append(language.format("remove.rules", impact.rules))
         }
-        return parts.joined(separator: ". ") + "."
+        return parts.joined(separator: "\n")
     }
 
     // the servers of a chain in order, e.g. 10.0.0.2:1080 > proxy.example.com:8080
     private func chainServers(_ chain: ProxyBridgeViewModel.ProxyConfig) -> String {
         let hops = ProxyChain.hops(of: chain, in: viewModel.proxyConfigs)
-        return hops?.map { "\($0.host):\(String($0.port))" }.joined(separator: " > ") ?? "broken chain"
+        return hops?.map { "\($0.host):\(String($0.port))" }.joined(separator: " > ") ?? language.text("broken chain")
     }
 
     private func typeColor(_ type: String) -> Color {
@@ -256,7 +259,7 @@ struct ProxyConfigEditorView: View {
                 Image(systemName: "network")
                     .font(.title2)
                     .foregroundColor(.accentColor)
-                Text(existing == nil ? "Add Proxy" : "Edit Proxy")
+                Text(LocalizedStringKey(existing == nil ? "Add Proxy" : "Edit Proxy"))
                     .font(.title2)
                     .fontWeight(.semibold)
                 Spacer()
@@ -276,7 +279,7 @@ struct ProxyConfigEditorView: View {
                                 if let text = texts.first { applyPasted(text) }
                             }
                         }
-                        Text(pasteError.isEmpty ? "socks5://user:pass@host:1080, http://host:8080 or host:port" : pasteError)
+                        Text(LocalizedStringKey(pasteError.isEmpty ? "socks5://user:pass@host:1080, http://host:8080 or host:port" : pasteError))
                             .font(.caption)
                             .foregroundColor(pasteError.isEmpty ? .secondary : .red)
                     }
@@ -321,7 +324,7 @@ struct ProxyConfigEditorView: View {
                     if !validationError.isEmpty {
                         HStack {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.red)
-                            Text(validationError).font(.caption).foregroundColor(.red)
+                            Text(LocalizedStringKey(validationError)).font(.caption).foregroundColor(.red)
                         }
                         .padding(.top, 4)
                     }
@@ -358,7 +361,7 @@ struct ProxyConfigEditorView: View {
     }
 
     @ViewBuilder
-    private func formTextField(label: String, placeholder: String, text: Binding<String>, required: Bool = false) -> some View {
+    private func formTextField(label: LocalizedStringKey, placeholder: LocalizedStringKey, text: Binding<String>, required: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Text(label).fontWeight(.medium)

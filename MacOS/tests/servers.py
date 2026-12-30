@@ -60,7 +60,8 @@ async def splice(cr, cw, ur, uw):
 
 # ---------------- SOCKS5 ----------------
 class UDPRelay(asyncio.DatagramProtocol):
-    def __init__(self, name):
+    def __init__(self, name, echo_only=False):
+        self.echo_only = echo_only
         self.name, self.client, self.transport = name, None, None
         self.up, self.down = 0, 0
 
@@ -83,6 +84,13 @@ class UDPRelay(asyncio.DatagramProtocol):
             self.up += 1
             if self.up == 1:
                 ev("udp_pkt", proxy=self.name, dest=host, port=port)
+            if self.echo_only:
+                # A local-only SOCKS server can test both address families even without
+                # a public IPv6 route. Never send the documentation addresses upstream.
+                if host in ("192.0.2.91", "2001:db8::91") and port == 443 and data[off:].startswith(b"pb-udp-"):
+                    self.down += 1
+                    self.transport.sendto(data[:off] + b"reply-" + data[off:], self.client)
+                return
             try:
                 self.transport.sendto(data[off:], (host, port))
             except Exception:
@@ -94,7 +102,7 @@ class UDPRelay(asyncio.DatagramProtocol):
             self.transport.sendto(hdr + data, self.client)
 
 
-async def socks_client(name, auth, blackhole, r, w):
+async def socks_client(name, auth, blackhole, r, w, *, echo_only=False):
     peer = w.get_extra_info("peername")
     ev("accept", proxy=name, src=peer[1])
     active["tcp"] += 1
@@ -160,9 +168,10 @@ async def socks_client(name, auth, blackhole, r, w):
             await w.drain()
             await splice(r, w, ur, uw)
         elif cmd == 3:
-            relay = UDPRelay(name)
-            # bound to all interfaces: a loopback-only socket can't send to the internet
-            tr, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: relay, local_addr=("0.0.0.0", 0))
+            relay = UDPRelay(name, echo_only)
+            # Only the internet tests need a non-loopback relay socket.
+            bind = "127.0.0.1" if echo_only else "0.0.0.0"
+            tr, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: relay, local_addr=(bind, 0))
             bport = tr.get_extra_info("sockname")[1]
             active["udp_assoc"] += 1
             ev("udp_assoc_open", proxy=name, relay_port=bport, active=active["udp_assoc"])

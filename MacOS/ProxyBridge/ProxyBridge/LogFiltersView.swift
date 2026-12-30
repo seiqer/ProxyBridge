@@ -3,6 +3,7 @@ import SwiftUI
 // edits the connection log filters of the active profile (#315). every change is saved and applies to new entries
 struct LogFiltersView: View {
     @ObservedObject var viewModel: ProxyBridgeViewModel
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @State private var filters: [LogFilter] = []
 
     var body: some View {
@@ -17,7 +18,7 @@ struct LogFiltersView: View {
             }
             .padding()
 
-            Text("Decide which connections are kept in the log of profile \"\(viewModel.activeProfile)\". A matching Exclude filter hides a connection. If there are Include filters, a connection is kept only when one of them matches. Empty or * matches anything, * and ? are wildcards. Only new connections are affected.")
+            Text(verbatim: language.format("Decide which connections are kept in the log of profile \"%@\". A matching Exclude filter hides a connection. If there are Include filters, a connection is kept only when one of them matches. Empty or * matches anything, * and ? are wildcards. Only new connections are affected.", viewModel.activeProfile))
                 .font(.callout)
                 .foregroundColor(.secondary)
                 .padding(.horizontal)
@@ -43,12 +44,12 @@ struct LogFiltersView: View {
                             TextField("Destination", text: $f.destination)
                             TextField("Port", text: $f.port).frame(width: 70)
                             Picker("", selection: $f.proto) {
-                                ForEach(LogFilter.protocols, id: \.self) { Text($0) }
+                                ForEach(LogFilter.protocols, id: \.self) { Text(LocalizedStringKey($0)).tag($0) }
                             }
                             .labelsHidden()
                             .frame(width: 75)
                             Picker("", selection: $f.action) {
-                                ForEach(LogFilter.actions, id: \.self) { Text($0) }
+                                ForEach(LogFilter.actions, id: \.self) { Text(LocalizedStringKey($0)).tag($0) }
                             }
                             .labelsHidden()
                             .frame(width: 150)

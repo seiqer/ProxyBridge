@@ -93,7 +93,7 @@ t("an empty profile has empty lists", (try? CLIProfileLoader.saved(named: "e", r
 let ok = CLIProfile(name: "w", proxies: [try! JSONDecoder().decode(CLIProxy.self, from: json(proxyA))], rules: [rule1, rule2])
 t("a good profile has no warnings", CLIProfileLoader.warnings(for: ok).isEmpty)
 var dangling = ok; dangling.rules.append(["action": "gone"])
-t("a rule pointing at a missing proxy warns", CLIProfileLoader.warnings(for: dangling).contains { $0.contains("rule 3") && $0.contains("go direct") })
+t("a rule pointing at a missing proxy warns", CLIProfileLoader.warnings(for: dangling).contains { $0.contains("rule 3") && $0.contains("blocked") })
 t("DIRECT and BLOCK never warn", CLIProfileLoader.warnings(for: CLIProfile(name: "w", proxies: [], rules: [["action": "DIRECT"], ["action": "BLOCK"]])).isEmpty)
 t("a rule with no action counts as DIRECT", CLIProfileLoader.warnings(for: CLIProfile(name: "w", proxies: [], rules: [[:]])).isEmpty)
 t("no rules warns", CLIProfileLoader.warnings(for: CLIProfile(name: "w", proxies: [], rules: [])).contains { $0.contains("no rules") })

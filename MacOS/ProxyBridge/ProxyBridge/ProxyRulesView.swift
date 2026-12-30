@@ -3,100 +3,14 @@ import NetworkExtension
 import UniformTypeIdentifiers
 import AppKit
 
-struct ProxyRule: Identifiable, Codable {
-    var localId: String
-    var name: String
-    let processNames: String
-    let targetHosts: String
-    let targetPorts: String
-    let ruleProtocol: String
-    let action: String
-    var enabled: Bool
-    // opt in to rules matching connections to 127.0.0.0/8 and ::1 (off by default)
-    var includeLocalhost: Bool = false
-
-    // localId is the stable gui side identity, ruleId in the extension is not stable
-    var id: String { localId }
-
-    enum CodingKeys: String, CodingKey {
-        case localId
-        case name
-        case processNames
-        case targetHosts
-        case targetPorts
-        case ruleProtocol = "protocol"
-        case action
-        case enabled
-        case includeLocalhost
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.localId = try c.decodeIfPresent(String.self, forKey: .localId) ?? UUID().uuidString
-        self.name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
-        self.processNames = try c.decode(String.self, forKey: .processNames)
-        self.targetHosts = try c.decode(String.self, forKey: .targetHosts)
-        self.targetPorts = try c.decode(String.self, forKey: .targetPorts)
-        self.ruleProtocol = try c.decode(String.self, forKey: .ruleProtocol)
-        self.action = try c.decode(String.self, forKey: .action)
-        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
-        self.includeLocalhost = try c.decodeIfPresent(Bool.self, forKey: .includeLocalhost) ?? false
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        // drop localId on export so imported rules get fresh ids
-        try c.encode(name, forKey: .name)
-        try c.encode(processNames, forKey: .processNames)
-        try c.encode(targetHosts, forKey: .targetHosts)
-        try c.encode(targetPorts, forKey: .targetPorts)
-        try c.encode(ruleProtocol, forKey: .ruleProtocol)
-        try c.encode(action, forKey: .action)
-        try c.encode(enabled, forKey: .enabled)
-        try c.encode(includeLocalhost, forKey: .includeLocalhost)
-    }
-
-    init(localId: String = UUID().uuidString, name: String = "", processNames: String, targetHosts: String, targetPorts: String, ruleProtocol: String, action: String, enabled: Bool, includeLocalhost: Bool = false) {
-        self.localId = localId
-        self.name = name
-        self.processNames = processNames
-        self.targetHosts = targetHosts
-        self.targetPorts = targetPorts
-        self.ruleProtocol = ruleProtocol
-        self.action = action
-        self.enabled = enabled
-        self.includeLocalhost = includeLocalhost
-    }
-
-    // UserDefaults stores rules as plain dictionaries, these bridge to that
-    init(dict: [String: Any]) {
-        self.localId = dict["localId"] as? String ?? UUID().uuidString
-        self.name = dict["name"] as? String ?? ""
-        self.processNames = dict["processNames"] as? String ?? ""
-        self.targetHosts = dict["targetHosts"] as? String ?? ""
-        self.targetPorts = dict["targetPorts"] as? String ?? ""
-        self.ruleProtocol = dict["protocol"] as? String ?? "BOTH"
-        self.action = dict["action"] as? String ?? "DIRECT"
-        self.enabled = dict["enabled"] as? Bool ?? true
-        self.includeLocalhost = dict["includeLocalhost"] as? Bool ?? false
-    }
-
-    func toDict() -> [String: Any] {
-        return [
-            "localId": localId,
-            "name": name,
-            "processNames": processNames,
-            "targetHosts": targetHosts,
-            "targetPorts": targetPorts,
-            "protocol": ruleProtocol,
-            "action": action,
-            "enabled": enabled,
-            "includeLocalhost": includeLocalhost
-        ]
+private extension DefaultProxy {
+    static func unavailableLabel(includeChildren: Bool) -> String {
+        includeChildren ? "Default (no proxy, BLOCK)" : "Default (no proxy, goes DIRECT)"
     }
 }
 
 struct ProxyRulesView: View {
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @ObservedObject var viewModel: ProxyBridgeViewModel
     @State private var rules: [ProxyRule] = []
     @State private var selectedRuleIds: Set<String> = []
@@ -121,7 +35,7 @@ struct ProxyRulesView: View {
                 }) {
                     HStack {
                         Image(systemName: selectedRuleIds.count == rules.count ? "checkmark.square" : "square")
-                        Text(selectedRuleIds.count == rules.count ? "Deselect All" : "Select All")
+                        Text(LocalizedStringKey(selectedRuleIds.count == rules.count ? "Deselect All" : "Select All"))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -159,6 +73,11 @@ struct ProxyRulesView: View {
             }
             .padding()
             
+            if let error = viewModel.ruleSyncError {
+                Label(LocalizedStringKey(error), systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .padding(.horizontal)
+            }
             if rules.isEmpty {
                 Spacer()
                 VStack(spacing: 12) {
@@ -245,29 +164,36 @@ struct ProxyRulesView: View {
                     }
                     .width(min: 90, ideal: 120)
 
-                    TableColumn("Bundle ID") { rule in
-                        Text(rule.processNames.isEmpty ? "Any" : rule.processNames)
+                    TableColumn("Process / Bundle ID") { rule in
+                        HStack(spacing: 4) {
+                            if rule.includeChildren {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .help("Includes child processes")
+                                    .accessibilityLabel("Includes child processes")
+                            }
+                            Text(rule.processNames.isEmpty ? language.text("Any") : rule.processNames)
+                        }
                     }
                     .width(min: 100, ideal: 140)
 
                     TableColumn("Target Hosts") { rule in
-                        Text((rule.targetHosts.isEmpty ? "Any" : rule.targetHosts) + (rule.includeLocalhost ? " + localhost" : ""))
+                        Text((rule.targetHosts.isEmpty ? language.text("Any") : rule.targetHosts) + (rule.includeLocalhost ? " + localhost" : ""))
                     }
                     .width(min: 100, ideal: 150)
 
                     TableColumn("Target Ports") { rule in
-                        Text(rule.targetPorts.isEmpty ? "Any" : rule.targetPorts)
+                        Text(rule.targetPorts.isEmpty ? language.text("Any") : rule.targetPorts)
                     }
                     .width(min: 70, ideal: 100)
 
                     TableColumn("Protocol") { rule in
-                        Text(rule.ruleProtocol)
+                        Text(rule.ruleProtocol == "BOTH" ? language.text("BOTH") : rule.ruleProtocol)
                     }
                     .width(64)
 
                     TableColumn("Action") { rule in
-                        Text(actionDisplayName(rule.action))
-                            .foregroundColor(actionColor(rule.action))
+                        Text(actionDisplayName(rule))
+                            .foregroundColor(actionColor(rule))
                             .fontWeight(.semibold)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -303,23 +229,23 @@ struct ProxyRulesView: View {
         )
     }
     
-    private func actionColor(_ action: String) -> Color {
-        switch action {
+    private func actionColor(_ rule: ProxyRule) -> Color {
+        switch rule.action {
         case "BLOCK": return .red
         case "DIRECT": return .blue
-        case DefaultProxy.action: return viewModel.effectiveDefaultProxy == nil ? .blue : .green
-        default: return .green  // any proxy config UUID
+        case DefaultProxy.action: return viewModel.effectiveDefaultProxy == nil ? (rule.includeChildren ? .red : .blue) : .green
+        default: return viewModel.proxyConfigs.contains { $0.id == rule.action } ? .green : .red
         }
     }
 
-    private func actionDisplayName(_ action: String) -> String {
-        switch action {
-        case "DIRECT", "BLOCK": return action
+    private func actionDisplayName(_ rule: ProxyRule) -> String {
+        switch rule.action {
+        case "DIRECT", "BLOCK": return language.text(rule.action)
         case DefaultProxy.action:
-            if let proxy = viewModel.effectiveDefaultProxy { return "Default (\(proxy.displayName))" }
-            return "Default (no proxy, goes DIRECT)"
+            if let proxy = viewModel.effectiveDefaultProxy { return language.format("Default (%@)", proxy.displayName(in: language)) }
+            return language.text(DefaultProxy.unavailableLabel(includeChildren: rule.includeChildren))
         default:
-            return viewModel.proxyConfigs.first(where: { $0.id == action })?.displayName ?? action
+            return viewModel.proxyConfigs.first(where: { $0.id == rule.action })?.displayName(in: language) ?? language.text("BLOCK (missing proxy)")
         }
     }
     
@@ -333,7 +259,7 @@ struct ProxyRulesView: View {
     private func saveAndSync() {
         UserDefaults.standard.set(rules.map { $0.toDict() }, forKey: "proxyRules")
         if let session = viewModel.tunnelSession {
-            RuleManager.resyncRules(session: session) { _, _ in }
+            viewModel.syncRules(session: session)
         }
     }
 
@@ -374,8 +300,8 @@ struct ProxyRulesView: View {
         let selectedRules = getSelectedRules()
         
         let savePanel = NSSavePanel()
-        savePanel.title = "Export Proxy Rules"
-        savePanel.message = "Choose a location to save the selected rules"
+        savePanel.title = language.text("Export Proxy Rules")
+        savePanel.message = language.text("Choose a location to save the selected rules")
         savePanel.nameFieldStringValue = "ProxyBridge-Rules.json"
         savePanel.allowedContentTypes = [.json]
         savePanel.canCreateDirectories = true
@@ -395,8 +321,8 @@ struct ProxyRulesView: View {
     
     private func importRulesFromFile() {
         let openPanel = NSOpenPanel()
-        openPanel.title = "Import Proxy Rules"
-        openPanel.message = "Choose a rules file to import"
+        openPanel.title = language.text("Import Proxy Rules")
+        openPanel.message = language.text("Choose a rules file to import")
         openPanel.allowedContentTypes = [.json]
         openPanel.allowsMultipleSelection = false
         openPanel.canChooseDirectories = false
@@ -421,6 +347,7 @@ struct ProxyRulesView: View {
 }
 
 struct RuleEditorView: View {
+    @AppStorage(AppLanguage.key) private var language = AppLanguage.system
     @ObservedObject var viewModel: ProxyBridgeViewModel
     var existingRule: ProxyRule?
     var onCommit: (ProxyRule) -> Void
@@ -434,7 +361,8 @@ struct RuleEditorView: View {
     @State private var selectedProtocol: String
     @State private var selectedAction: String
     @State private var includeLocalhost: Bool
-    @State private var appPickNote = ""
+    @State private var includeChildren: Bool
+    @State private var uncoveredApps = ""
 
     private var isEditMode: Bool { existingRule != nil }
 
@@ -452,11 +380,12 @@ struct RuleEditorView: View {
         let defaultAction = existingRule?.action ?? (viewModel.proxyConfigs.isEmpty ? "DIRECT" : DefaultProxy.action)
         _selectedAction = State(initialValue: defaultAction)
         _includeLocalhost = State(initialValue: existingRule?.includeLocalhost ?? false)
+        _includeChildren = State(initialValue: existingRule?.includeChildren ?? false)
     }
 
     var body: some View {
         VStack(spacing: 20) {
-            Text(isEditMode ? "Edit Rule" : "Add Rule")
+            Text(LocalizedStringKey(isEditMode ? "Edit Rule" : "Add Rule"))
                 .font(.title2)
                 .fontWeight(.semibold)
 
@@ -473,16 +402,27 @@ struct RuleEditorView: View {
                         label: "Process / Bundle Identifier",
                         placeholder: "*",
                         text: $processNames,
-                        hint: "Matches the bundle id or the process name. Examples: com.apple.Safari; curl; Google Chrome Helper; *chrome*; *",
+                        hint: "Match a process name, executable path or bundle ID. Separate patterns with a comma or semicolon.",
                         trailingButton: ("Choose App...", chooseApps)
                     )
-                    if !appPickNote.isEmpty {
+                    if !uncoveredApps.isEmpty {
                         HStack(alignment: .top, spacing: 4) {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.yellow)
-                            Text(appPickNote).font(.caption).foregroundColor(.secondary)
+                            Text(language.format(
+                                "Only the bundle id was added for %@, so its helper programs are not covered. The path has a character a rule cannot hold (; , or *), or it is not an app.",
+                                uncoveredApps
+                            )).font(.caption).foregroundColor(.secondary)
                         }
                     }
                     
+                    VStack(alignment: .leading, spacing: 4) {
+                        Toggle("Include Children", isOn: $includeChildren)
+                            .toggleStyle(.checkbox)
+                            .fontWeight(.medium)
+                        Text("Also match descendants while their parent chain can be verified. For a command in Terminal, enter the command's executable name or path.")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
+
                     formField(
                         label: "Target hosts",
                         placeholder: "*",
@@ -492,9 +432,9 @@ struct RuleEditorView: View {
                     HStack(spacing: 4) {
                         Image(systemName: viewModel.isDNSEnabled ? "info.circle" : "exclamationmark.triangle.fill")
                             .foregroundColor(viewModel.isDNSEnabled ? .secondary : .orange)
-                        Text(viewModel.isDNSEnabled
+                        Text(language.text(viewModel.isDNSEnabled
                              ? "Host names only match when Enable DNS is on in the Proxy menu. IP addresses always work."
-                             : "Enable DNS is off in the Proxy menu, so host names do not match. IP addresses still work.")
+                             : "Enable DNS is off in the Proxy menu, so host names do not match. IP addresses still work."))
                             .font(.caption).foregroundColor(.secondary)
                     }
                     
@@ -514,7 +454,7 @@ struct RuleEditorView: View {
 
                     HStack(spacing: 4) {
                         Image(systemName: "info.circle").foregroundColor(.secondary)
-                        Text("Target hosts and ports only apply to TCP. UDP rules match on the app (bundle id) only.")
+                        Text("UDP uses the first destination for the entire socket. If it is unknown, rules with Include Children require unrestricted hosts and ports.")
                             .font(.caption).foregroundColor(.secondary)
                     }
 
@@ -544,11 +484,17 @@ struct RuleEditorView: View {
                             Text("BLOCK").tag("BLOCK")
                             if !viewModel.proxyConfigs.isEmpty {
                                 Divider()
-                                Text("Default (\(viewModel.effectiveDefaultProxy?.displayName ?? "no proxy"))").tag(DefaultProxy.action)
+                                Text(language.format("Default (%@)", viewModel.effectiveDefaultProxy?.displayName(in: language) ?? language.text("no proxy"))).tag(DefaultProxy.action)
                                 Divider()
                                 ForEach(viewModel.proxyConfigs) { config in
-                                    Text(config.displayName).tag(config.id)
+                                    Text(config.displayName(in: language)).tag(config.id)
                                 }
+                            } else if selectedAction == DefaultProxy.action {
+                                Text(language.text(DefaultProxy.unavailableLabel(includeChildren: includeChildren))).tag(DefaultProxy.action)
+                            }
+                            if !DefaultProxy.reservedActions.contains(selectedAction),
+                               !viewModel.proxyConfigs.contains(where: { $0.id == selectedAction }) {
+                                Text("BLOCK (missing proxy)").tag(selectedAction)
                             }
                         }
                         .pickerStyle(.menu)
@@ -558,7 +504,7 @@ struct RuleEditorView: View {
                             if noUDP {
                                 HStack(spacing: 4) {
                                     Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.yellow)
-                                    Text("UDP only works with a SOCKS5 proxy. HTTP proxies and chains do not carry UDP, it goes direct.")
+                                    Text("HTTP proxies and chains cannot carry UDP. Matching UDP traffic will be blocked.")
                                         .font(.caption).foregroundColor(.secondary)
                                 }
                             }
@@ -596,19 +542,22 @@ struct RuleEditorView: View {
     }
     
     @ViewBuilder
-    private func formField(label: String, placeholder: String, text: Binding<String>, hint: String,
-                           trailingButton: (title: String, action: () -> Void)? = nil) -> some View {
+    private func formField(label: LocalizedStringKey, placeholder: LocalizedStringKey, text: Binding<String>, hint: String,
+                           trailingButton: (title: LocalizedStringKey, action: () -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(label)
                 .fontWeight(.medium)
             HStack {
                 TextField(placeholder, text: text)
                     .textFieldStyle(.roundedBorder)
+                    .labelsHidden()
+                    .accessibilityLabel(Text(label))
                 if let button = trailingButton {
                     Button(button.title, action: button.action)
                 }
             }
-            Text(hint)
+            // Markdown would swallow the asterisks in wildcard examples.
+            Text(verbatim: language.text(hint))
                 .font(.caption)
                 .foregroundColor(.secondary)
         }
@@ -618,8 +567,8 @@ struct RuleEditorView: View {
     // path of the bundle, so the helpers and programs inside it match too
     private func chooseApps() {
         let panel = NSOpenPanel()
-        panel.title = "Choose Apps"
-        panel.message = "Pick the apps this rule is for. Their helper programs are included."
+        panel.title = language.text("Choose Apps")
+        panel.message = language.text("Pick the apps this rule is for. Their helper programs are included.")
         panel.allowedContentTypes = [.applicationBundle]
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowsMultipleSelection = true
@@ -635,8 +584,7 @@ struct RuleEditorView: View {
         if panel.urls.count == 1, ruleName.trimmingCharacters(in: .whitespaces).isEmpty {
             ruleName = AppRulePattern.displayName(of: panel.urls[0])
         }
-        appPickNote = notCovered.isEmpty ? "" :
-            "Only the bundle id was added for \(notCovered.joined(separator: ", ")), so its helper programs are not covered. The path has a character a rule cannot hold (; , or *), or it is not an app."
+        uncoveredApps = notCovered.joined(separator: ", ")
     }
 
     private func saveRule() {
@@ -649,7 +597,8 @@ struct RuleEditorView: View {
             ruleProtocol: selectedProtocol,
             action: selectedAction,
             enabled: existingRule?.enabled ?? true,
-            includeLocalhost: includeLocalhost
+            includeLocalhost: includeLocalhost,
+            includeChildren: includeChildren
         )
         onCommit(rule)
         dismiss()

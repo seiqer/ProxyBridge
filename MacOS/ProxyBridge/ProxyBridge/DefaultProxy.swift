@@ -4,7 +4,7 @@ import Foundation
 // profile's default, so a whole rule set can move to another proxy by changing one setting.
 //
 // The extension never sees "DEFAULT". Just before the rules are sent, the app replaces it with the
-// real proxy id (or DIRECT when there is no proxy), and sends the rules again when the default changes.
+// real proxy id or the no-proxy action, and sends the rules again when the default changes.
 nonisolated enum DefaultProxy {
     // the action a rule has when it follows the default proxy
     static let action = "DEFAULT"
@@ -25,12 +25,17 @@ nonisolated enum DefaultProxy {
         return proxyIds.contains(a) ? a : nil
     }
 
-    // the rules with every "DEFAULT" action replaced by `target`
+    // An opted-in process tree must not silently become direct when its proxy disappears.
+    // Older profiles keep their established no-default and explicit deletion behavior.
+    static func withoutProxy(for rule: [String: Any]) -> String {
+        (rule["includeChildren"] as? Bool) == true ? "BLOCK" : "DIRECT"
+    }
+
     static func resolve(_ rules: [[String: Any]], to target: String) -> [[String: Any]] {
         rules.map { rule in
             guard (rule["action"] as? String) == action else { return rule }
             var copy = rule
-            copy["action"] = target
+            copy["action"] = target == "DIRECT" ? withoutProxy(for: rule) : target
             return copy
         }
     }
